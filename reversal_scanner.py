@@ -453,6 +453,8 @@ class ScannerState:
             "holders_status": self.holders_status,
             "holders_market": self.holders_market,
             "market_now": self.current_resolution(),
+            "up_price": self.up_price,
+            "down_price": self.down_price,
             "server_time": time.time(),
         }
 
@@ -1144,7 +1146,7 @@ DASHBOARD_HTML: str = """<!doctype html>
   </div>
   <div class="card span12">
     <h2>Polymarket Balinalari (top-5 holder) · <span id="hstat" class="sub"></span> <span id="hmkt" class="sub"></span></h2>
-    <table><thead><tr><th>#</th><th>Yön</th><th>Cüzdan</th><th>İsim</th><th>YES (Up)</th><th>NO (Down)</th><th>Durum (kapanışa göre)</th></tr></thead>
+    <table><thead><tr><th>#</th><th>Yön</th><th>Cüzdan</th><th>İsim</th><th>YES pay (~$ değer)</th><th>NO pay (~$ değer)</th><th>Durum (kapanışa göre)</th></tr></thead>
     <tbody id="holders"><tr><td colspan="6" class="empty">veri bekleniyor</td></tr></tbody></table>
   </div>
 </main>
@@ -1266,11 +1268,13 @@ async function tick(){
     hmkt.style.color=mkt.resolved==='YES'?'var(--up)':'var(--down)';
   } else { hmkt.textContent='· market yönü bekleniyor'; hmkt.style.color='var(--mut)'; }
   const res=mkt?mkt.resolved:null;
+  const up=s.up_price, dp=s.down_price;
+  const payCell=(sh,pr)=> sh>0 ? (fmt(sh,0)+' pay'+(pr!=null?(' <span style="color:var(--mut)">~$'+fmt(sh*pr,0)+'</span>'):'')) : '—';
   const ht=document.getElementById('holders');
   ht.innerHTML=(s.holders&&s.holders.length)?s.holders.map((h,i)=>{
     const cls=h.side==='BOTH'?'twoside':(h.side==='YES'?'tup':'tdn');
     const lbl=h.side==='BOTH'?'⚌ İKİ TARAF':(h.side==='YES'?'YUKARI':'AŞAĞI');
-    const y=h.yes>0?('$'+fmt(h.yes,0)):'—', n=h.no>0?('$'+fmt(h.no,0)):'—';
+    const y=payCell(h.yes,up), n=payCell(h.no,dp);
     const eff=h.yes>=h.no?'YES':'NO';  // etkin (buyuk) taraf
     let st='—', sc='var(--mut)';
     if(res){const w=eff===res; sc=w?'var(--up)':'var(--down)';
