@@ -94,6 +94,7 @@ kopyalayıp düzenle (systemd `EnvironmentFile` veya `run.sh` otomatik yükler).
 | `REVERSAL_LOOKBACK_SEC` | `60` | Dönüş istatistiği hesap penceresi |
 | `PAPER_STAKE_USDC` | `10` | Net PnL için çağrı başına varsayımsal $ notional |
 | `PRICE_POLL_SEC` | `10` | Canlı YES/NO (gamma) fiyat yoklama aralığı |
+| `ALARM_ENTRY_MIN` | `10` | Bu pencerede ≥ bu kadar alarm → son dakikada giriş tetikler (0=kapalı) |
 | `PAPER_REQUIRE_WHALE` | `false` | `true`: güçlü sinyal için taze balina duvarı şartı |
 | `HOLDERS_ENABLED` | `true` | Holder takibini aç/kapat |
 | `HOLDERS_POLL_SEC` | `60.0` | Holder + market çözüm aralığı |
@@ -125,11 +126,15 @@ fill değil — bunun için CLOB fiyat feed'i gerekir, kardeş
 `reversal-trading/paper_executor.py` bunu yapıyor).
 
 **Model:**
-- **Giriş son dakikada:** çağrı yalnızca pencerenin son `ENTRY_WINDOW_SEC` (60)
-  saniyesinde açılabilir. O anda **dönüş istatistiği** — son `REVERSAL_LOOKBACK_SEC`
-  (60) sn'de `|OBI| ≥ STRONG_OBI_THRESHOLD` olan tick'lerin **dominant taraftaki
-  oranı** (0..1) — `REVERSAL_STAT_MIN`'i (0.5) aşmalı. Yani "son 1 dk boyunca
-  sürekli tek-yönlü aşırı baskı biriktiyse (yay gerildi) gir" mantığı.
+- **Giriş son dakikada** (`ENTRY_WINDOW_SEC`, 60 sn) ve iki tetikleyiciden
+  **biri** sağlanınca açılır:
+  1. **Dönüş istatistiği** — son `REVERSAL_LOOKBACK_SEC` (60) sn'de `|OBI| ≥
+     STRONG_OBI_THRESHOLD` olan tick'lerin **dominant taraftaki oranı** ≥
+     `REVERSAL_STAT_MIN` (0.5). "Yay gerildi" mantığı.
+  2. **Alarm sayısı** — bu **pencerede** biriken reversal alarmı sayısı ≥
+     `ALARM_ENTRY_MIN` (10). Yoğun tek-yönlü baski. **Alarm sayacı her pencere
+     sıfırlanır** (market kapanınca "alarmlar kapanır", o pencerenin işi biter).
+  Yön her iki durumda dominant baskının tersidir (reversal).
 - Aktif 5dk market için **pencere başına tek çağrı** (`window_ts` dedup — aynı
   markette ikinci/zıt çağrı yok).
 - Yön: `PAPER_DIRECTION=reversal` (varsayılan) → baskının **tersi** (+OBI aşırı

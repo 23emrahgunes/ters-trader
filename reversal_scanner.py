@@ -92,6 +92,10 @@ REVERSAL_STAT_MIN: float = _env_f("REVERSAL_STAT_MIN", 0.5)           # giris ic
 # outcome fiyati (canli). Kazanan $1'e cozer. Fiyat yoksa o cagri PnL'e katilmaz.
 PAPER_STAKE_USDC: float = _env_f("PAPER_STAKE_USDC", 10.0)
 PRICE_POLL_SEC: float = _env_f("PRICE_POLL_SEC", 10.0)                # gamma fiyat yoklama araligi
+# Alarm-sayisi tetikleyicisi: bu pencerede >= bu kadar reversal alarmi olduysa
+# (yani yogun tek-yonlu baski) son dakikada paper giris acilabilir. Alarm sayaci
+# her pencere sifirlanir (market kapaninca "alarmlar kapanir"). 0 = kapali.
+ALARM_ENTRY_MIN: int = _env_i("ALARM_ENTRY_MIN", 10)
 
 HOLDERS_POLL_SEC: float = _env_f("HOLDERS_POLL_SEC", 60.0)
 HOLDERS_ENABLED: bool = _env_b("HOLDERS_ENABLED", True)
@@ -176,6 +180,11 @@ class ScannerState:
     # Rolling gecmis (dashboard tablolari)
     alarms: deque = field(default_factory=lambda: deque(maxlen=25))
     whales: deque = field(default_factory=lambda: deque(maxlen=25))
+    # Pencere-bazli alarm sayaci (her pencere sifirlanir -> "market kapaninca kapan")
+    alarm_window_ts: int = 0
+    window_alarm_count: int = 0
+    window_alarm_yes: int = 0
+    window_alarm_no: int = 0
     # OBI zaman serisi (son dakika donus istatistigi icin): (ts, obi)
     obi_hist: deque = field(default_factory=lambda: deque(maxlen=2000))
     # Paper trade (pencere-cozumu): pencere basina tek "cagri" + kapali gecmis
@@ -201,7 +210,22 @@ class ScannerState:
             return True
         return False
 
+    def roll_alarm_window(self, now: float) -> None:
+        """Pencere degistiyse alarm sayaclarini sifirla (market kapaninca kapan)."""
+        win = window_ts(now)
+        if win != self.alarm_window_ts:
+            self.alarm_window_ts = win
+            self.window_alarm_count = 0
+            self.window_alarm_yes = 0
+            self.window_alarm_no = 0
+
     def record_alarm(self, direction: str, obi: float, now: float) -> None:
+        self.roll_alarm_window(now)
+        self.window_alarm_count += 1
+        if direction == "YES":
+            self.window_alarm_yes += 1
+        else:
+            self.window_alarm_no += 1
         clean = self.clean_btc_usd
         self.alarms.appendleft(
             {"ts": now, "dir": direction, "obi": round(obi, 3),
@@ -303,9 +327,17 @@ class ScannerState:
         sec_left = win + WINDOW_SEC - now
         if sec_left > ENTRY_WINDOW_SEC:
             return  # henuz son dakikaya girilmedi
+        # Iki tetikleyici: (1) donus istatistigi >= esik, (2) pencere alarm sayisi >= esik.
         stat, dom = self.reversal_stat(now)
-        if dom is None or stat < REVERSAL_STAT_MIN:
-            return  # son dakikada donus istatistigi yetersiz
+        trig_stat = dom is not None and stat >= REVERSAL_STAT_MIN
+        alarm_ct = self.window_alarm_count
+        trig_alarm = ALARM_ENTRY_MIN > 0 and alarm_ct >= ALARM_ENTRY_MIN
+        if not (trig_stat or trig_alarm):
+            return  # ne istatistik ne alarm-sayisi yeterli
+        # Dominant taraf: istatistik tetiklediyse onun dom'u, yoksa alarm cogunlugu.
+        if not trig_stat:
+            dom = "+" if self.window_alarm_yes >= self.window_alarm_no else "-"
+        trigger = "stat+alarm" if (trig_stat and trig_alarm) else ("stat" if trig_stat else "alarm")
         if PAPER_REQUIRE_WHALE and not self._whale_fresh(now):
             return
         open_price, source = self._window_open(win)
@@ -335,11 +367,13 @@ class ScannerState:
             "open_price": round(open_price, 2),
             "source": source,
             "entry_cprice": round(cprice, 4) if cprice else None,
+            "trigger": trigger,
+            "entry_alarms": alarm_ct,
         }
         log.warning(
-            "\U0001F4BC [PAPER CAGRI #%d] pencere %d | son %.0fsn | donus_ist=%.2f dom=%s (%s) -> %s "
-            "@ %s | acilis %.2f (%s)",
-            self.paper_seq, win, sec_left, stat, dom, PAPER_DIRECTION, side,
+            "\U0001F4BC [PAPER CAGRI #%d] pencere %d | son %.0fsn | tetik=%s (ist=%.2f alarm=%d) "
+            "dom=%s (%s) -> %s @ %s | acilis %.2f (%s)",
+            self.paper_seq, win, sec_left, trigger, stat, alarm_ct, dom, PAPER_DIRECTION, side,
             f"{cprice:.3f}c" if cprice else "fiyat yok", open_price, source,
         )
 
@@ -455,6 +489,12 @@ class ScannerState:
             "market_now": self.current_resolution(),
             "up_price": self.up_price,
             "down_price": self.down_price,
+            "window_alarms": {
+                "count": self.window_alarm_count,
+                "yes": self.window_alarm_yes,
+                "no": self.window_alarm_no,
+                "min": ALARM_ENTRY_MIN,
+            },
             "server_time": time.time(),
         }
 
@@ -520,6 +560,7 @@ def evaluate_reversal(state: ScannerState, obi: float) -> None:
     """OBI esigi asilirsa terse donus alarmi uretir (debounce'lu)."""
     now = time.time()
     state.push_obi(obi, now)  # son dakika donus istatistigi icin zaman serisi
+    state.roll_alarm_window(now)  # pencere degistiyse alarm sayaclarini sifirla
     clean = state.clean_btc_usd
     price_txt = f"{clean:,.2f} USD" if clean is not None else "parite bekliyor"
 
@@ -1135,7 +1176,7 @@ DASHBOARD_HTML: str = """<!doctype html>
     <tbody id="paperTrades"><tr><td colspan="6" class="empty">henüz cagri yok</td></tr></tbody></table>
   </div>
   <div class="card span6">
-    <h2>\U0001F6A8 Son Ters Donus Alarmlari</h2>
+    <h2>\U0001F6A8 Son Ters Donus Alarmlari · <span id="almCt" class="sub"></span></h2>
     <table><thead><tr><th>Saat</th><th>Yon</th><th>OBI</th><th>BTC/USD</th></tr></thead>
     <tbody id="alarms"><tr><td colspan="4" class="empty">henüz alarm yok</td></tr></tbody></table>
   </div>
@@ -1246,6 +1287,12 @@ async function tick(){
     :'<tr><td colspan="6" class="empty">henüz çağrı yok</td></tr>';
 
   // Alarmlar
+  const wa=s.window_alarms||{};
+  const almCt=document.getElementById('almCt');
+  if(almCt){
+    almCt.textContent='bu pencerede '+(wa.count||0)+' alarm'+(wa.min>0?(' (giriş eşiği '+wa.min+')'):'');
+    almCt.style.color=(wa.min>0&&(wa.count||0)>=wa.min)?'var(--up)':'var(--mut)';
+  }
   const at=document.getElementById('alarms');
   at.innerHTML=(s.alarms&&s.alarms.length)?s.alarms.map(x=>
     `<tr><td>${hhmmss(x.ts)}</td><td><span class="tag ${x.dir==='YES'?'tup':'tdn'}">${x.dir}</span></td>`+
