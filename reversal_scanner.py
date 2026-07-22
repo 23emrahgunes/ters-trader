@@ -66,14 +66,19 @@ WHALE_WALL_BTC: float = _env_f("WHALE_WALL_BTC", 50.0)    # tek fiyatta balina d
 DEPTH_LEVELS: int = _env_i("DEPTH_LEVELS", 10)            # OBI icin ilk N kademe
 ALARM_DEBOUNCE_SEC: float = _env_f("ALARM_DEBOUNCE_SEC", 10.0)
 
-# --- Paper trade (guclu sinyal -> sanal pozisyon; GERCEK EMIR YOK) ---------- #
-# NOT: Bu scanner'in Polymarket CLOB fiyat feed'i yok; dolayisiyla gercek ¢ bazli
-# fill modellenemez. Bunun yerine YON-PROXY: guclu sinyalde sinyalin yonunde
-# sanal pozisyon acilir, PAPER_HORIZON_SEC sonunda Binance kusursuz fiyati o yonde
-# hareket ettiyse KAZANC sayilir. Isabet (%) + kumulatif yon ($) olcer.
+# --- Paper trade (guclu sinyal -> sanal "cagri"; GERCEK EMIR YOK) ----------- #
+# MODEL: 5dk pencere BASINA TEK cagri. Guclu sinyalde (|OBI|>=esik) o pencere icin
+# bir yon secilir ve PENCERE KAPANISINDA gercek market cozumune gore puanlanir:
+#   market UP cozer  <=> kapanis > acilis(price-to-beat);  DOWN cozer <=> tersi.
+# Acilis/kapanis: RTDS Chainlink (VPS'te canli, gercek Polymarket sonucu) ya da
+# yoksa Binance kusursuz fiyat (pencere-hizali yedek). Ayni markette YES ve NO
+# ayni sonucun iki yuzu -> ikisi birden kaybedemez. Olcut: ISABET (%).
+# Yon haritasi:
+#   reversal (varsayilan): +OBI (asiri alici, tepe) -> NO/asagi; -OBI -> YES/yukari
+#   momentum: +OBI -> YES/yukari; -OBI -> NO/asagi (spec metni)
 PAPER_ENABLED: bool = _env_b("PAPER_ENABLED", True)
 STRONG_OBI_THRESHOLD: float = _env_f("STRONG_OBI_THRESHOLD", 0.80)
-PAPER_HORIZON_SEC: float = _env_f("PAPER_HORIZON_SEC", 120.0)
+PAPER_DIRECTION: str = _env("PAPER_DIRECTION", "reversal").lower()  # reversal | momentum
 PAPER_REQUIRE_WHALE: bool = _env_b("PAPER_REQUIRE_WHALE", False)
 WHALE_CONFIRM_SEC: float = _env_f("WHALE_CONFIRM_SEC", 5.0)
 
@@ -150,13 +155,17 @@ class ScannerState:
     price_to_beat: Optional[float] = None
     p2b_source: str = ""
     window_ts_cur: int = 0
+    # Binance-tabanli pencere acilisi (RTDS yoksa yedek "price-to-beat")
+    win_open_binance: Optional[float] = None
+    win_open_ts: int = 0
     # Rolling gecmis (dashboard tablolari)
     alarms: deque = field(default_factory=lambda: deque(maxlen=25))
     whales: deque = field(default_factory=lambda: deque(maxlen=25))
-    # Paper trade (yon-proxy): tek acik pozisyon + kapali islem gecmisi
+    # Paper trade (pencere-cozumu): pencere basina tek "cagri" + kapali gecmis
     paper_open: Optional[dict] = None
     paper_trades: deque = field(default_factory=lambda: deque(maxlen=25))
     paper_seq: int = 0
+    paper_last_window: int = 0            # cagri acilan son pencere (tekrar acmayi engeller)
     # Yon basina son alarm zamani (debounce): {"YES": ts, "NO": ts}
     _last_alarm: dict[str, float] = field(default_factory=dict)
 
@@ -188,88 +197,125 @@ class ScannerState:
             {"ts": now, "side": side, "price": round(price, 2), "qty": round(qty, 2)}
         )
 
-    # --- Paper trade (yon-proxy) -------------------------------------------- #
+    # --- Paper trade (pencere-cozumu) --------------------------------------- #
     def _whale_fresh(self, now: float) -> bool:
         """Son balina duvari WHALE_CONFIRM_SEC icinde mi (taze onay)."""
         if self.last_whale is None:
             return False
         return (now - self.last_whale[3]) <= WHALE_CONFIRM_SEC
 
+    def update_window_open(self, now: float) -> None:
+        """Her pencerenin ilk kusursuz fiyatini Binance-tabanli acilis olarak yakalar
+        (RTDS yoksa price-to-beat yedegi)."""
+        clean = self.clean_btc_usd
+        if clean is None:
+            return
+        win = window_ts(now)
+        if win != self.win_open_ts:
+            self.win_open_ts = win
+            self.win_open_binance = clean
+
+    def _window_open(self, win: int) -> tuple[Optional[float], str]:
+        """Verilen pencerenin acilis fiyati: RTDS price-to-beat (gercek) yoksa Binance."""
+        if self.price_to_beat and self.window_ts_cur == win:
+            return self.price_to_beat, "chainlink"
+        if self.win_open_binance and self.win_open_ts == win:
+            return self.win_open_binance, "binance"
+        return None, ""
+
+    def _window_close(self, source: str) -> Optional[float]:
+        """Pencere kapanis fiyati (acilisla ayni kaynaktan)."""
+        if source == "chainlink":
+            return self.poly_btc or None
+        return self.clean_btc_usd
+
     def maybe_open_paper(self, obi: float, now: float) -> None:
-        """Guclu sinyalde (|OBI| >= esik) tek sanal pozisyon acar."""
+        """Guclu sinyalde, aktif 5dk pencere icin TEK 'cagri' acar (reversal/momentum)."""
         if not PAPER_ENABLED or self.paper_open is not None:
             return
         if abs(obi) < STRONG_OBI_THRESHOLD:
             return
+        win = window_ts(now)
+        if win == self.paper_last_window:
+            return  # bu pencerede zaten cagri acildi (tek pozisyon/market)
         if PAPER_REQUIRE_WHALE and not self._whale_fresh(now):
             return
-        entry = self.clean_btc_usd
-        if entry is None:
-            return  # parite yok -> settle edilemez, acma
-        side = "YES" if obi > 0 else "NO"
+        open_price, source = self._window_open(win)
+        if open_price is None:
+            return  # pencere acilisi henuz bilinmiyor (gec katilim) -> puanlanamaz, acma
+        # Yon haritasi: reversal -> baskinin TERSI; momentum -> baski yonu.
+        if PAPER_DIRECTION == "momentum":
+            side = "YES" if obi > 0 else "NO"
+        else:  # reversal (varsayilan)
+            side = "NO" if obi > 0 else "YES"
         self.paper_seq += 1
+        self.paper_last_window = win
         self.paper_open = {
             "id": self.paper_seq,
+            "window_ts": win,
             "side": side,
+            "dir_mode": PAPER_DIRECTION,
             "entry_obi": round(obi, 3),
             "entry_ts": now,
-            "settle_ts": now + PAPER_HORIZON_SEC,
-            "entry_price": round(entry, 2),
+            "open_price": round(open_price, 2),
+            "source": source,
         }
         log.warning(
-            "\U0001F4BC [PAPER GIRIS #%d] guclu sinyal OBI=%+.3f -> %s @ %.2f (%.0fs tut)",
-            self.paper_seq, obi, side, entry, PAPER_HORIZON_SEC,
+            "\U0001F4BC [PAPER CAGRI #%d] pencere %d | OBI=%+.3f (%s) -> %s | acilis %.2f (%s) "
+            "| kapanista cozulecek",
+            self.paper_seq, win, obi, PAPER_DIRECTION, side, open_price, source,
         )
 
     def settle_paper_if_due(self, now: float) -> None:
-        """Sure dolduysa acik pozisyonu Binance kusursuz fiyatla settle eder."""
+        """Pencere kapandiginda cagriyi gercek market cozumune gore puanlar."""
         p = self.paper_open
-        if p is None or now < p["settle_ts"]:
+        if p is None or now < p["window_ts"] + WINDOW_SEC:
             return
-        exit_price = self.clean_btc_usd
-        if exit_price is None:
-            return  # fiyat yoksa bir sonraki tick'te dene
-        pnl = (exit_price - p["entry_price"]) if p["side"] == "YES" \
-            else (p["entry_price"] - exit_price)
-        win = pnl > 0
-        trade = {**p, "exit_price": round(exit_price, 2),
-                 "pnl": round(pnl, 2), "win": win, "settled_ts": now}
+        close_price = self._window_close(p["source"])
+        if close_price is None:
+            return  # kapanis fiyati yok -> sonraki tick'te dene
+        open_price = p["open_price"]
+        resolved = "YES" if close_price > open_price else "NO"  # UP=YES / DOWN=NO
+        win = p["side"] == resolved
+        margin = round(close_price - open_price, 2)  # +: market yukari cozdu
+        trade = {**p, "close_price": round(close_price, 2), "resolved": resolved,
+                 "margin": margin, "win": win, "settled_ts": now}
         self.paper_trades.appendleft(trade)
         self.paper_open = None
         log.warning(
-            "\U0001F4BC [PAPER SETTLE #%d] %s giris %.2f -> cikis %.2f | PnL %+.2f $ | %s",
-            trade["id"], trade["side"], trade["entry_price"], exit_price, pnl,
-            "KAZANC" if win else "KAYIP",
+            "\U0001F4BC [PAPER SONUC #%d] cagri %s | market %s cozdu (acilis %.2f -> kapanis %.2f, "
+            "marj %+.2f) | %s",
+            trade["id"], p["side"], resolved, open_price, close_price, margin,
+            "ISABET" if win else "ISKA",
         )
 
     def paper_summary(self) -> dict:
-        """Dashboard icin paper trade ozeti (acik pozisyon + istatistik + gecmis)."""
+        """Dashboard icin paper ozeti (acik cagri + isabet istatistigi + gecmis)."""
         trades = list(self.paper_trades)
         n = len(trades)
         wins = sum(1 for t in trades if t["win"])
-        cum = sum(t["pnl"] for t in trades)
         op: Optional[dict] = None
         if self.paper_open is not None:
-            cur = self.clean_btc_usd
-            unreal = None
-            if cur is not None:
-                unreal = (cur - self.paper_open["entry_price"]) \
-                    if self.paper_open["side"] == "YES" \
-                    else (self.paper_open["entry_price"] - cur)
+            p = self.paper_open
+            close_now = self._window_close(p["source"])
+            prov = None  # su an kapansa ne cozerdi (provizyonel)
+            if close_now is not None:
+                resolved_now = "YES" if close_now > p["open_price"] else "NO"
+                prov = {"resolved": resolved_now, "win": p["side"] == resolved_now,
+                        "margin": round(close_now - p["open_price"], 2)}
             op = {
-                **self.paper_open,
-                "unreal": round(unreal, 2) if unreal is not None else None,
-                "sec_left": round(max(0.0, self.paper_open["settle_ts"] - time.time()), 1),
+                **p,
+                "sec_left": round(max(0.0, p["window_ts"] + WINDOW_SEC - time.time()), 1),
+                "prov": prov,
             }
         return {
             "enabled": PAPER_ENABLED,
             "strong_threshold": STRONG_OBI_THRESHOLD,
-            "horizon_sec": PAPER_HORIZON_SEC,
+            "direction": PAPER_DIRECTION,
             "open": op,
             "n": n,
             "wins": wins,
             "hit_rate": round(100.0 * wins / n, 1) if n else None,
-            "cum_pnl": round(cum, 2),
             "trades": trades,
         }
 
@@ -411,7 +457,8 @@ def _handle_depth(state: ScannerState, data: dict) -> None:
         return
 
     now = time.time()
-    # Vadesi dolan paper pozisyonu her tick'te settle etme firsati.
+    # Pencere acilisini yakala + kapanan pencerenin paper cagrisini cozme firsati.
+    state.update_window_open(now)
     state.settle_paper_if_due(now)
     for side, levels in (("BID/ALIS", bids), ("ASK/SATIS", asks)):
         wall = find_whale_wall(levels)
@@ -872,15 +919,15 @@ DASHBOARD_HTML: str = """<!doctype html>
     <div class="banner" id="banner">Sinyal bekleniyor — OBI esik dahilinde.</div>
   </div>
   <div class="card span12">
-    <h2>\U0001F4BC Paper Trade — guclu sinyal (|OBI| &ge; <span id="strTxt">0.80</span>, yon proxy · sanal)</h2>
-    <div class="banner" id="paperOpen">acik pozisyon yok — guclu sinyal bekleniyor</div>
+    <h2>\U0001F4BC Paper Trade — pencere cozumu (|OBI| &ge; <span id="strTxt">0.80</span> · <span id="pDir">reversal</span> · sanal)</h2>
+    <div class="banner" id="paperOpen">acik cagri yok — guclu sinyal bekleniyor</div>
     <div style="display:flex;gap:34px;margin:14px 2px 6px;flex-wrap:wrap">
-      <div><div class="sub">Islem</div><div class="big mono" id="pN">0</div></div>
+      <div><div class="sub">Cagri</div><div class="big mono" id="pN">0</div></div>
       <div><div class="sub">Isabet</div><div class="big mono" id="pHit">—</div></div>
-      <div><div class="sub">Kumulatif yon ($)</div><div class="big mono" id="pCum">—</div></div>
+      <div><div class="sub">Yon modu</div><div class="big mono" id="pDir2">—</div></div>
     </div>
-    <table><thead><tr><th>Saat</th><th>Yon</th><th>Giris</th><th>Cikis</th><th>PnL ($)</th><th>Sonuc</th></tr></thead>
-    <tbody id="paperTrades"><tr><td colspan="6" class="empty">henüz paper işlem yok</td></tr></tbody></table>
+    <table><thead><tr><th>Saat</th><th>Cagri</th><th>Market</th><th>Acilis→Kapanis</th><th>Marj ($)</th><th>Isabet</th></tr></thead>
+    <tbody id="paperTrades"><tr><td colspan="6" class="empty">henüz cagri yok</td></tr></tbody></table>
   </div>
   <div class="card span6">
     <h2>\U0001F6A8 Son Ters Donus Alarmlari</h2>
@@ -957,29 +1004,31 @@ async function tick(){
   else{b.className='banner';
     b.textContent='Sinyal bekleniyor — OBI esik dahilinde ('+fmt(obi,3)+').';}
 
-  // Paper trade
+  // Paper trade (pencere cozumu)
   const P=s.paper||{};
   document.getElementById('strTxt').textContent=P.strong_threshold;
+  document.getElementById('pDir').textContent=P.direction||'';
+  document.getElementById('pDir2').textContent=P.direction||'—';
   const po=document.getElementById('paperOpen');
   if(P.open){
-    const u=P.open.unreal;
-    po.className='banner '+(P.open.side==='YES'?'yes':'no');
-    po.innerHTML=`AÇIK POZİSYON: <b>${P.open.side}</b> · giriş $${fmt(P.open.entry_price)} · `+
-      `giriş OBI ${(P.open.entry_obi>=0?'+':'')+fmt(P.open.entry_obi,3)} · `+
-      `anlık ${u==null?'—':((u>=0?'▲ +':'▼ ')+fmt(u)+' $')} · settle ${Math.round(P.open.sec_left)} sn`;
-  } else { po.className='banner'; po.textContent='açık pozisyon yok — güçlü sinyal bekleniyor'; }
+    const o=P.open, pr=o.prov;
+    po.className='banner '+(pr?(pr.win?'yes':'no'):(o.side==='YES'?'yes':'no'));
+    po.innerHTML=`AÇIK ÇAĞRI: <b>${o.side}</b> (pencere ${o.window_ts}, OBI ${(o.entry_obi>=0?'+':'')+fmt(o.entry_obi,3)}) · `+
+      `açılış $${fmt(o.open_price)} (${o.source}) · `+
+      (pr?`şu an <b>${pr.resolved}</b> çözer → ${pr.win?'✅ isabet':'❌ ıska'} (marj ${(pr.margin>=0?'+':'')+fmt(pr.margin)} $) · `:'')+
+      `kapanışa ${Math.round(o.sec_left)} sn`;
+  } else { po.className='banner'; po.textContent='açık çağrı yok — güçlü sinyal bekleniyor'; }
   document.getElementById('pN').textContent=P.n||0;
   document.getElementById('pHit').textContent=P.hit_rate==null?'—':(P.hit_rate+'%');
-  const pc=document.getElementById('pCum');
-  pc.textContent=P.cum_pnl==null?'—':((P.cum_pnl>=0?'+':'')+fmt(P.cum_pnl)+' $');
-  pc.style.color=(P.cum_pnl||0)>=0?'var(--up)':'var(--down)';
   const pt=document.getElementById('paperTrades');
   pt.innerHTML=(P.trades&&P.trades.length)?P.trades.map(t=>
-    `<tr><td>${hhmmss(t.settled_ts)}</td><td><span class="tag ${t.side==='YES'?'tup':'tdn'}">${t.side}</span></td>`+
-    `<td>$${fmt(t.entry_price)}</td><td>$${fmt(t.exit_price)}</td>`+
-    `<td style="color:${t.pnl>=0?'var(--up)':'var(--down)'}">${(t.pnl>=0?'+':'')+fmt(t.pnl)}</td>`+
-    `<td>${t.win?'✅':'❌'} ${t.win?'KAZANC':'KAYIP'}</td></tr>`).join('')
-    :'<tr><td colspan="6" class="empty">henüz paper işlem yok</td></tr>';
+    `<tr><td>${hhmmss(t.settled_ts)}</td>`+
+    `<td><span class="tag ${t.side==='YES'?'tup':'tdn'}">${t.side}</span></td>`+
+    `<td><span class="tag ${t.resolved==='YES'?'tup':'tdn'}">${t.resolved}</span></td>`+
+    `<td>$${fmt(t.open_price)} → $${fmt(t.close_price)}</td>`+
+    `<td style="color:${t.margin>=0?'var(--up)':'var(--down)'}">${(t.margin>=0?'+':'')+fmt(t.margin)}</td>`+
+    `<td>${t.win?'✅ ISABET':'❌ ISKA'}</td></tr>`).join('')
+    :'<tr><td colspan="6" class="empty">henüz çağrı yok</td></tr>';
 
   // Alarmlar
   const at=document.getElementById('alarms');

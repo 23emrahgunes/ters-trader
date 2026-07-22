@@ -22,10 +22,12 @@ gecikmesinden önce uyarır.
    RTDS akışından pencere sınırından sonraki ilk tick (`first_after`) ile
    yakalanır — Polymarket'in resmi `openPrice`'ıyla bit-bit aynı. Canlı fiyat −
    açılış = **gap** (▲ yukarı / ▼ aşağı), pencerede kalan süreyle birlikte.
-7. **💼 Paper trade (güçlü sinyal, yön-proxy · SANAL)** — `|OBI| ≥ 0.80` güçlü
-   sinyalde sinyalin yönünde tek sanal pozisyon açar; `PAPER_HORIZON_SEC` sonunda
-   Binance kusursuz fiyatı o yönde hareket ettiyse KAZANÇ sayar. İsabet (%) +
-   kümülatif yön ($) izlenir. **Gerçek emir yok.**
+7. **💼 Paper trade (pencere çözümü · SANAL)** — `|OBI| ≥ 0.80` güçlü sinyalde,
+   aktif 5dk market için **pencere başına TEK çağrı** açar ve **pencere
+   kapanışında gerçek market çözümüne** göre puanlar: market UP çözer ⇔ kapanış >
+   açılış (price-to-beat). Yön haritası `reversal` (varsayılan: +OBI→NO/aşağı,
+   −OBI→YES/yukarı) ya da `momentum`. Ölçüt: **isabet (%)**. Aynı markette YES/NO
+   aynı sonucun iki yüzü — ikisi birden kaybedemez. **Gerçek emir yok.**
 8. **Polymarket balinaları** — data-api'den top-5 holder her 60 sn arka planda
    (opsiyonel; hata/engel botu çökertmez).
 
@@ -82,7 +84,7 @@ kopyalayıp düzenle (systemd `EnvironmentFile` veya `run.sh` otomatik yükler).
 | `DEPTH_LEVELS` | `10` | OBI'de kullanılan kademe sayısı |
 | `ALARM_DEBOUNCE_SEC` | `10.0` | Aynı yön için tekrar alarm bekleme |
 | `PAPER_ENABLED` | `true` | Paper trade katmanını aç/kapat |
-| `PAPER_HORIZON_SEC` | `120.0` | Sanal pozisyon tutma (settle) süresi |
+| `PAPER_DIRECTION` | `reversal` | `reversal` (+OBI→NO) veya `momentum` (+OBI→YES) |
 | `PAPER_REQUIRE_WHALE` | `false` | `true`: güçlü sinyal için taze balina duvarı şartı |
 | `HOLDERS_ENABLED` | `true` | Holder takibini aç/kapat |
 | `HOLDERS_POLL_SEC` | `60.0` | Holder + market çözüm aralığı |
@@ -107,22 +109,25 @@ Polymarket panellerini (Chainlink canlı BTC + price-to-beat + holder) doldurmak
 Binance akımları (spot) engelli değildir; bot ana işlevini (OBI + balina duvarı
 + reversal alarmı + kusursuz parite) engelsiz görür.
 
-## 💼 Paper trade neden "yön-proxy"?
+## 💼 Paper trade — "pencere çözümü" modeli
 
-Bu scanner'ın **Polymarket CLOB (emir defteri) fiyat feed'i yoktur** — yalnız
-Binance mikroyapısı ve (engelsizse) Chainlink fiyatı vardır. Bu yüzden gerçek
-bir Polymarket ¢ kontratı fill'i (YES/NO'yu şu fiyata al) **modellenemez**.
+Amaç, sinyalin **market yönünü doğru bilme isabetini** ölçmektir (¢ bazlı gerçek
+fill değil — bunun için CLOB fiyat feed'i gerekir, kardeş
+`reversal-trading/paper_executor.py` bunu yapıyor).
 
-Onun yerine paper katmanı **yön isabetini** ölçer: güçlü sinyalde sinyalin
-öngördüğü yönde (+OBI→YES/yukarı, −OBI→NO/aşağı) sanal pozisyon açılır ve
-`PAPER_HORIZON_SEC` sonunda Binance kusursuz fiyatı o yönde hareket ettiyse
-kazanç sayılır. Metrikler: **isabet %** ve **kümülatif yön ($)**. Aynı anda tek
-pozisyon tutulur (piramitleme yok). Bu, sinyal kalitesini ölçen bir araştırma
-proxy'sidir — gerçek Polymarket PnL'i değildir.
+**Model:**
+- Güçlü sinyalde (`|OBI| ≥ STRONG_OBI_THRESHOLD`) aktif 5dk market için **pencere
+  başına tek çağrı** açılır (`window_ts` dedup — aynı markette ikinci/zıt çağrı yok).
+- Yön: `PAPER_DIRECTION=reversal` (varsayılan) → baskının **tersi** (+OBI aşırı
+  alıcı = tepe → `NO`/aşağı; −OBI → `YES`/yukarı). `momentum` → baskı yönü.
+- **Pencere kapanışında gerçek market çözümüne** göre puanlanır: market `YES` (UP)
+  çözer ⇔ `kapanış > açılış`. Açılış = RTDS Chainlink **price-to-beat** (VPS'te
+  canlı → gerçek Polymarket sonucu), yoksa Binance pencere-açılışı (yedek).
+- İsabet = çağrı == market sonucu. **Aynı markette YES ve NO aynı sonucun iki
+  yüzüdür → ikisi birden kaybedemez** (önceki "yön-proxy"in kusuru buydu).
 
-Gerçekçi ¢ bazlı paper trade istenirse Polymarket CLOB feed'inin de eklenmesi
-gerekir (kardeş `reversal-trading/paper_executor.py` bunu `depth_walk_v1` fill
-modeliyle zaten yapıyor).
+Ölçüt tek: **isabet (%)**. Kararsız kaldığında (pencere açılışı yakalanamadıysa,
+ör. bot pencere ortasında başladıysa) o pencerede çağrı açılmaz.
 
 ## Kapsam dışı
 
