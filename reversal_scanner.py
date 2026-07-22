@@ -96,6 +96,16 @@ PRICE_POLL_SEC: float = _env_f("PRICE_POLL_SEC", 10.0)                # gamma fi
 # (yani yogun tek-yonlu baski) son dakikada paper giris acilabilir. Alarm sayaci
 # her pencere sifirlanir (market kapaninca "alarmlar kapanir"). 0 = kapali.
 ALARM_ENTRY_MIN: int = _env_i("ALARM_ENTRY_MIN", 10)
+# Balina AGRESIF ISLEM AKISI (USD) — 3. paper tetikleyici. Her aggTrade'i USD'ye
+# cevirir ($=fiyat×miktar), >= WHALE_MIN_USD olanlari "balina" sayar, son
+# WHALE_FLOW_SEC'te net akisi (alim−satim USD) hesaplar. Fiyat price-to-beat'in
+# TERS tarafindayken (or. altinda) balinalar mesafeyi kapatacak yonde (alim)
+# WHALE_NET_MIN_USD'den fazla vuruyorsa -> o yone (YES) reversal girisi.
+WHALE_FLOW_SEC: float = _env_f("WHALE_FLOW_SEC", 30.0)
+WHALE_MIN_USD: float = _env_f("WHALE_MIN_USD", 10000.0)
+WHALE_NET_MIN_USD: float = _env_f("WHALE_NET_MIN_USD", 50000.0)
+WHALE_GAP_MAX_USD: float = _env_f("WHALE_GAP_MAX_USD", 0.0)   # |gap| ust siniri (0=sinirsiz)
+WHALE_TIERS: tuple = (10000.0, 20000.0, 50000.0, 100000.0)    # USD kademe kenarlari
 
 HOLDERS_POLL_SEC: float = _env_f("HOLDERS_POLL_SEC", 60.0)
 HOLDERS_ENABLED: bool = _env_b("HOLDERS_ENABLED", True)
@@ -109,11 +119,11 @@ LOG_LEVEL: str = _env("LOG_LEVEL", "INFO").upper()
 DASH_HOST: str = _env("DASH_HOST", "127.0.0.1")
 DASH_PORT: int = _env_i("DASH_PORT", 8899)
 
-# Tek combined stream: uc akimi bir sokette dinleriz.
+# Tek combined stream: ticker + parite + depth20 + aggTrade (balina akisi).
 BINANCE_WS_URL: str = _env(
     "BINANCE_WS_URL",
     "wss://stream.binance.com:9443/stream"
-    "?streams=btcusdt@ticker/usdcusdt@ticker/btcusdt@depth20@100ms",
+    "?streams=btcusdt@ticker/usdcusdt@ticker/btcusdt@depth20@100ms/btcusdt@aggTrade",
 )
 
 # DIKKAT: Spec'teki "https://polymarket.com{condition_id}&limit=5" hatalidir.
@@ -187,6 +197,8 @@ class ScannerState:
     window_alarm_no: int = 0
     # OBI zaman serisi (son dakika donus istatistigi icin): (ts, obi)
     obi_hist: deque = field(default_factory=lambda: deque(maxlen=2000))
+    # Balina agresif islem akisi: (ts, usd, is_buy) — yalniz >= WHALE_MIN_USD
+    whale_trades: deque = field(default_factory=lambda: deque(maxlen=5000))
     # Paper trade (pencere-cozumu): pencere basina tek "cagri" + kapali gecmis
     paper_open: Optional[dict] = None
     paper_trades: deque = field(default_factory=lambda: deque(maxlen=25))
@@ -317,6 +329,77 @@ class ScannerState:
         same_side = pos if dom == "+" else neg
         return same_side / len(recent), dom
 
+    # --- Balina agresif islem akisi (USD) ----------------------------------- #
+    def push_trade(self, usd: float, is_buy: bool, now: float) -> None:
+        """Balina buyuklugundeki bir agresif islemi akisa ekler."""
+        if usd >= WHALE_MIN_USD:
+            self.whale_trades.append((now, usd, is_buy))
+
+    def whale_flow(self, now: float) -> dict:
+        """Son WHALE_FLOW_SEC'te balina akisi: net (alim−satim), kademe kirilimi."""
+        cutoff = now - WHALE_FLOW_SEC
+        buy = sell = 0.0
+        n = 0
+        # kademeler: [10-20k],[20-50k],[50-100k],[100k+]
+        bands = [{"lo": WHALE_TIERS[0], "hi": WHALE_TIERS[1], "buy": 0.0, "sell": 0.0},
+                 {"lo": WHALE_TIERS[1], "hi": WHALE_TIERS[2], "buy": 0.0, "sell": 0.0},
+                 {"lo": WHALE_TIERS[2], "hi": WHALE_TIERS[3], "buy": 0.0, "sell": 0.0},
+                 {"lo": WHALE_TIERS[3], "hi": None, "buy": 0.0, "sell": 0.0}]
+        for ts, usd, is_buy in self.whale_trades:
+            if ts < cutoff:
+                continue
+            n += 1
+            if usd >= WHALE_TIERS[3]:
+                bi = 3
+            elif usd >= WHALE_TIERS[2]:
+                bi = 2
+            elif usd >= WHALE_TIERS[1]:
+                bi = 1
+            else:
+                bi = 0
+            if is_buy:
+                buy += usd
+                bands[bi]["buy"] += usd
+            else:
+                sell += usd
+                bands[bi]["sell"] += usd
+        for b in bands:
+            b["buy"] = round(b["buy"], 0)
+            b["sell"] = round(b["sell"], 0)
+        return {"net": round(buy - sell, 0), "buy": round(buy, 0),
+                "sell": round(sell, 0), "bands": bands, "n": n}
+
+    def whale_gap_signal(self, now: float) -> Optional[dict]:
+        """Fiyat p2b'nin ters tarafindayken balinalar mesafeyi kapatacak yonde
+        vuruyorsa (net akis) reversal tarafini dondurur; yoksa side=None."""
+        flow = self.whale_flow(now)
+        net = flow["net"]
+        price = self.poly_btc or self.clean_btc_usd
+        p2b = self.price_to_beat or self.win_open_binance
+        if not price or not p2b:
+            return {"side": None, "net": net, "gap": None, "flow": flow}
+        gap = price - p2b
+        side = None
+        if gap < 0 and net >= WHALE_NET_MIN_USD:      # acilis ALTINDA + balina ALIM -> yukari
+            side = "YES"
+        elif gap > 0 and net <= -WHALE_NET_MIN_USD:   # acilis USTUNDE + balina SATIM -> asagi
+            side = "NO"
+        if side and WHALE_GAP_MAX_USD > 0 and abs(gap) > WHALE_GAP_MAX_USD:
+            side = None  # mesafe kapanamayacak kadar buyuk
+        return {"side": side, "net": net, "gap": round(gap, 2), "flow": flow}
+
+    def whale_summary(self, now: float) -> dict:
+        """Dashboard icin balina akisi + gap + tetik."""
+        sig = self.whale_gap_signal(now)
+        f = sig["flow"]
+        return {
+            "net": f["net"], "buy": f["buy"], "sell": f["sell"],
+            "bands": f["bands"], "n": f["n"],
+            "gap": sig["gap"], "side": sig["side"],
+            "min_usd": WHALE_MIN_USD, "net_min": WHALE_NET_MIN_USD,
+            "window_sec": WHALE_FLOW_SEC,
+        }
+
     def maybe_open_paper(self, obi: float, now: float) -> None:
         """SON DAKIKADA + donus istatistigi yeterliyse pencere icin TEK cagri acar."""
         if not PAPER_ENABLED or self.paper_open is not None:
@@ -327,27 +410,34 @@ class ScannerState:
         sec_left = win + WINDOW_SEC - now
         if sec_left > ENTRY_WINDOW_SEC:
             return  # henuz son dakikaya girilmedi
-        # Iki tetikleyici: (1) donus istatistigi >= esik, (2) pencere alarm sayisi >= esik.
+        # Uc tetikleyici: (1) donus istatistigi, (2) pencere alarm sayisi,
+        # (3) balina+gap (agresif balina akisi mesafeyi kapatiyor).
         stat, dom = self.reversal_stat(now)
         trig_stat = dom is not None and stat >= REVERSAL_STAT_MIN
         alarm_ct = self.window_alarm_count
         trig_alarm = ALARM_ENTRY_MIN > 0 and alarm_ct >= ALARM_ENTRY_MIN
-        if not (trig_stat or trig_alarm):
-            return  # ne istatistik ne alarm-sayisi yeterli
-        # Dominant taraf: istatistik tetiklediyse onun dom'u, yoksa alarm cogunlugu.
-        if not trig_stat:
-            dom = "+" if self.window_alarm_yes >= self.window_alarm_no else "-"
-        trigger = "stat+alarm" if (trig_stat and trig_alarm) else ("stat" if trig_stat else "alarm")
+        wsig = self.whale_gap_signal(now)
+        trig_whale = wsig["side"] is not None
+        if not (trig_stat or trig_alarm or trig_whale):
+            return  # hicbir tetikleyici yeterli degil
         if PAPER_REQUIRE_WHALE and not self._whale_fresh(now):
             return
         open_price, source = self._window_open(win)
         if open_price is None:
             return  # pencere acilisi bilinmiyor (gec katilim) -> puanlanamaz, acma
-        # Yon: reversal -> dominant baskinin TERSI; momentum -> baski yonu.
-        if PAPER_DIRECTION == "momentum":
-            side = "YES" if dom == "+" else "NO"
-        else:  # reversal (varsayilan)
-            side = "NO" if dom == "+" else "YES"
+        # Yon secimi: balina tetigi BALINANIN ittigi tarafi verir (takip); stat/alarm
+        # ise reversal (dominant baskinin tersi). Oncelik: balina > stat > alarm.
+        if trig_whale:
+            side = wsig["side"]
+            trigger = "whale"
+        else:
+            if not trig_stat:
+                dom = "+" if self.window_alarm_yes >= self.window_alarm_no else "-"
+            trigger = "stat+alarm" if (trig_stat and trig_alarm) else ("stat" if trig_stat else "alarm")
+            if PAPER_DIRECTION == "momentum":
+                side = "YES" if dom == "+" else "NO"
+            else:  # reversal (varsayilan)
+                side = "NO" if dom == "+" else "YES"
         # Giris kontrat fiyati (o anki gamma outcome fiyati) -> net PnL girisi.
         cprice = None
         if self.price_window_ts == win:
@@ -369,11 +459,14 @@ class ScannerState:
             "entry_cprice": round(cprice, 4) if cprice else None,
             "trigger": trigger,
             "entry_alarms": alarm_ct,
+            "entry_whale_net": wsig["net"],
+            "entry_gap": wsig["gap"],
         }
         log.warning(
-            "\U0001F4BC [PAPER CAGRI #%d] pencere %d | son %.0fsn | tetik=%s (ist=%.2f alarm=%d) "
-            "dom=%s (%s) -> %s @ %s | acilis %.2f (%s)",
-            self.paper_seq, win, sec_left, trigger, stat, alarm_ct, dom, PAPER_DIRECTION, side,
+            "\U0001F4BC [PAPER CAGRI #%d] pencere %d | son %.0fsn | tetik=%s (ist=%.2f alarm=%d "
+            "balina_net=%.0f$ gap=%s) -> %s @ %s | acilis %.2f (%s)",
+            self.paper_seq, win, sec_left, trigger, stat, alarm_ct, wsig["net"],
+            f"{wsig['gap']:+.1f}" if wsig["gap"] is not None else "?", side,
             f"{cprice:.3f}c" if cprice else "fiyat yok", open_price, source,
         )
 
@@ -495,6 +588,7 @@ class ScannerState:
                 "no": self.window_alarm_no,
                 "min": ALARM_ENTRY_MIN,
             },
+            "whale_flow": self.whale_summary(time.time()),
             "server_time": time.time(),
         }
 
@@ -632,6 +726,22 @@ def _handle_ticker(state: ScannerState, stream: str, data: dict) -> None:
         state.usdc_usdt = last
 
 
+def _handle_trade(state: ScannerState, data: dict) -> None:
+    """aggTrade -> USD buyuklugu + taraf (taker) -> balina akisina ekle.
+
+    m=is_buyer_maker: False ise alici taker (AGRESIF ALIM), True ise satici taker.
+    """
+    try:
+        price = float(data["p"])
+        qty = float(data["q"])
+    except (KeyError, TypeError, ValueError):
+        return
+    if price <= 0.0 or qty <= 0.0:
+        return
+    is_buy = not bool(data.get("m", False))
+    state.push_trade(price * qty, is_buy, time.time())
+
+
 # --------------------------------------------------------------------------- #
 # Gorev 1 — Binance WebSocket dongusu (reconnect + backoff)
 # --------------------------------------------------------------------------- #
@@ -660,7 +770,9 @@ async def binance_ws_loop(state: ScannerState, stop: asyncio.Event) -> None:
                         continue
                     stream, data = parsed
                     try:
-                        if "depth" in stream:
+                        if "aggTrade" in stream:
+                            _handle_trade(state, data)
+                        elif "depth" in stream:
                             _handle_depth(state, data)
                         elif "ticker" in stream:
                             _handle_ticker(state, stream, data)
@@ -1175,6 +1287,17 @@ DASHBOARD_HTML: str = """<!doctype html>
     <table><thead><tr><th>Saat</th><th>Cagri</th><th>Market</th><th>Giris ¢</th><th>Isabet</th><th>PnL ($)</th></tr></thead>
     <tbody id="paperTrades"><tr><td colspan="6" class="empty">henüz cagri yok</td></tr></tbody></table>
   </div>
+  <div class="card span12">
+    <h2>\U0001F40B Balina Akisi (agresif işlem, USD, son <span id="wfSec">30</span>sn) · <span id="wfGap" class="sub"></span></h2>
+    <div style="display:flex;gap:34px;margin:4px 2px 12px;flex-wrap:wrap;align-items:flex-end">
+      <div><div class="sub">Net (alım−satım)</div><div class="big mono" id="wfNet">—</div></div>
+      <div><div class="sub">Alım $</div><div class="big mono" id="wfBuy">—</div></div>
+      <div><div class="sub">Satım $</div><div class="big mono" id="wfSell">—</div></div>
+      <div><div class="sub">Tetik (yön)</div><div class="big mono" id="wfSig">—</div></div>
+    </div>
+    <table><thead><tr><th>Kademe (USD)</th><th>Alım $</th><th>Satım $</th><th>Net $</th></tr></thead>
+    <tbody id="wfBands"><tr><td colspan="4" class="empty">akış bekleniyor</td></tr></tbody></table>
+  </div>
   <div class="card span6">
     <h2>\U0001F6A8 Son Ters Donus Alarmlari · <span id="almCt" class="sub"></span></h2>
     <table><thead><tr><th>Saat</th><th>Yon</th><th>OBI</th><th>BTC/USD</th></tr></thead>
@@ -1285,6 +1408,32 @@ async function tick(){
     `<td>${t.win?'✅ ISABET':'❌ ISKA'}</td>`+
     `<td style="color:${(t.pnl||0)>=0?'var(--up)':'var(--down)'}">${t.pnl==null?'—':((t.pnl>=0?'+':'')+fmt(t.pnl))}</td></tr>`).join('')
     :'<tr><td colspan="6" class="empty">henüz çağrı yok</td></tr>';
+
+  // Balina akisi (agresif, USD)
+  const W=s.whale_flow||{};
+  document.getElementById('wfSec').textContent=Math.round(W.window_sec||30);
+  const wfNet=document.getElementById('wfNet');
+  wfNet.textContent=(W.net==null)?'—':((W.net>=0?'+':'')+'$'+fmt(W.net,0));
+  wfNet.style.color=(W.net||0)>=0?'var(--up)':'var(--down)';
+  document.getElementById('wfBuy').textContent=W.buy==null?'—':('$'+fmt(W.buy,0));
+  document.getElementById('wfBuy').style.color='var(--up)';
+  document.getElementById('wfSell').textContent=W.sell==null?'—':('$'+fmt(W.sell,0));
+  document.getElementById('wfSell').style.color='var(--down)';
+  const wfGap=document.getElementById('wfGap');
+  wfGap.textContent=(W.gap==null)?'gap bekleniyor (p2b yok)':('p2b mesafesi '+(W.gap>=0?'+':'')+fmt(W.gap)+' $');
+  wfGap.style.color=(W.gap==null)?'var(--mut)':(W.gap>=0?'var(--up)':'var(--down)');
+  const wfSig=document.getElementById('wfSig');
+  if(W.side){wfSig.textContent=(W.side==='YES'?'▲ YUKARI (YES)':'▼ AŞAĞI (NO)');wfSig.style.color=W.side==='YES'?'var(--up)':'var(--down)';}
+  else{wfSig.textContent='—';wfSig.style.color='var(--mut)';}
+  const wb=document.getElementById('wfBands');
+  wb.innerHTML=(W.bands&&W.bands.length)?W.bands.map(b=>{
+    const lbl=b.hi==null?('$'+fmt(b.lo/1000,0)+'k+'):('$'+fmt(b.lo/1000,0)+'–'+fmt(b.hi/1000,0)+'k');
+    const net=(b.buy||0)-(b.sell||0);
+    return `<tr><td>${lbl}</td>`+
+      `<td style="color:var(--up)">${b.buy>0?'$'+fmt(b.buy,0):'—'}</td>`+
+      `<td style="color:var(--down)">${b.sell>0?'$'+fmt(b.sell,0):'—'}</td>`+
+      `<td style="color:${net>=0?'var(--up)':'var(--down)'}">${(net>=0?'+':'')+'$'+fmt(net,0)}</td></tr>`;
+  }).join(''):'<tr><td colspan="4" class="empty">akış bekleniyor</td></tr>';
 
   // Alarmlar
   const wa=s.window_alarms||{};

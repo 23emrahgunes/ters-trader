@@ -95,6 +95,10 @@ kopyalayıp düzenle (systemd `EnvironmentFile` veya `run.sh` otomatik yükler).
 | `PAPER_STAKE_USDC` | `10` | Net PnL için çağrı başına varsayımsal $ notional |
 | `PRICE_POLL_SEC` | `10` | Canlı YES/NO (gamma) fiyat yoklama aralığı |
 | `ALARM_ENTRY_MIN` | `10` | Bu pencerede ≥ bu kadar alarm → son dakikada giriş tetikler (0=kapalı) |
+| `WHALE_FLOW_SEC` | `30` | Balina akış penceresi (sn) |
+| `WHALE_MIN_USD` | `10000` | Bir işlemin "balina" sayılma USD eşiği |
+| `WHALE_NET_MIN_USD` | `50000` | Balina tetiği için gereken net akış ($) |
+| `WHALE_GAP_MAX_USD` | `0` | \|gap\| üst sınırı, $ (0=sınırsız) |
 | `PAPER_REQUIRE_WHALE` | `false` | `true`: güçlü sinyal için taze balina duvarı şartı |
 | `HOLDERS_ENABLED` | `true` | Holder takibini aç/kapat |
 | `HOLDERS_POLL_SEC` | `60.0` | Holder + market çözüm aralığı |
@@ -134,7 +138,14 @@ fill değil — bunun için CLOB fiyat feed'i gerekir, kardeş
   2. **Alarm sayısı** — bu **pencerede** biriken reversal alarmı sayısı ≥
      `ALARM_ENTRY_MIN` (10). Yoğun tek-yönlü baski. **Alarm sayacı her pencere
      sıfırlanır** (market kapanınca "alarmlar kapanır", o pencerenin işi biter).
-  Yön her iki durumda dominant baskının tersidir (reversal).
+  3. **🐋 Balina akışı + gap** — `btcusdt@aggTrade` akışından her agresif işlem
+     USD'ye çevrilir (`$=fiyat×miktar`), `≥ WHALE_MIN_USD` olanlar **balina**
+     sayılır, son `WHALE_FLOW_SEC` (30) sn'de **net akış** (alım−satım $) hesaplanır
+     ve $10k/$20k/$50k/$100k kademelere ayrılır. Fiyat price-to-beat'in **ters
+     tarafındayken** balinalar mesafeyi kapatacak yönde ≥ `WHALE_NET_MIN_USD`
+     vuruyorsa → **balinanın ittiği yöne** giriş (altta+alım → YUKARI/YES).
+  Yön: 1–2 için dominant baskının **tersi** (contrarian reversal); 3 için
+  **balinayı takip** (mesafeyi kapatan taraf). Öncelik: balina > istatistik > alarm.
 - Aktif 5dk market için **pencere başına tek çağrı** (`window_ts` dedup — aynı
   markette ikinci/zıt çağrı yok).
 - Yön: `PAPER_DIRECTION=reversal` (varsayılan) → baskının **tersi** (+OBI aşırı
