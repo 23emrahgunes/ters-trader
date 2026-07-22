@@ -739,18 +739,19 @@ def _side_label(outcome_index: int, outcomes: Optional[list]) -> tuple[str, str]
 
 
 def _fetch_holders(condition_id: str, outcomes: Optional[list]) -> list[dict]:
-    """Iki outcome token grubunun holder'larini birlestirir, YES/NO etiketler,
-    bakiyeye gore siralar, top-5 doner. (asyncio.to_thread icinde calisir.)"""
+    """Holder'lari CUZDAN bazinda birlestirir: her cuzdanin YES ve NO payini
+    toplar, ikisi de >0 ise 'iki taraf' (hedge/MM) isaretler, toplam paya gore
+    siralar, top-5 doner. (asyncio.to_thread icinde calisir.)"""
     resp = requests.get(
         HOLDERS_URL,
-        params={"market": condition_id, "limit": 20},
+        params={"market": condition_id, "limit": 50},
         headers=HTTP_HEADERS,
         timeout=3,
     )
     resp.raise_for_status()
     payload = resp.json()
     groups = payload if isinstance(payload, list) else [payload]
-    merged: list[dict] = []
+    agg: dict[str, dict] = {}
     for grp in groups:
         if not isinstance(grp, dict):
             continue
@@ -765,16 +766,29 @@ def _fetch_holders(condition_id: str, outcomes: Optional[list]) -> list[dict]:
                 idx = int(h.get("outcomeIndex", 0))
             except (TypeError, ValueError):
                 idx = 0
-            label, side = _side_label(idx, outcomes)
-            merged.append({
-                "address": str(h.get("proxyWallet") or h.get("address") or "?"),
-                "name": str(h.get("pseudonym") or h.get("name") or ""),
-                "amount": round(amount, 2),
-                "outcome": label,
-                "side": side,
-            })
-    merged.sort(key=lambda x: x["amount"], reverse=True)
-    return merged[:5]
+            _, side = _side_label(idx, outcomes)
+            addr = str(h.get("proxyWallet") or h.get("address") or "?")
+            entry = agg.setdefault(addr, {"address": addr, "name": "", "yes": 0.0, "no": 0.0})
+            entry["yes" if side == "YES" else "no"] += amount
+            if not entry["name"]:
+                entry["name"] = str(h.get("pseudonym") or h.get("name") or "")
+    rows: list[dict] = []
+    for entry in agg.values():
+        yes, no = entry["yes"], entry["no"]
+        both = yes > 0 and no > 0
+        net_side = "BOTH" if both else ("YES" if yes >= no else "NO")
+        rows.append({
+            "address": entry["address"],
+            "name": entry["name"],
+            "yes": round(yes, 2),
+            "no": round(no, 2),
+            "total": round(yes + no, 2),
+            "net": round(yes - no, 2),
+            "both": both,
+            "side": net_side,
+        })
+    rows.sort(key=lambda x: x["total"], reverse=True)
+    return rows[:5]
 
 
 def _resolve_market(win_ts: int) -> tuple[Optional[str], Optional[list]]:
@@ -827,8 +841,9 @@ async def poly_holders_loop(state: ScannerState, stop: asyncio.Event) -> None:
                     log.info("[POLY BALINALARI] top-%d (iki taraf birlesik) %s:",
                              len(holders), cid[:12])
                     for i, h in enumerate(holders, 1):
-                        log.info("   %d. [%s/%s] %s -> %s",
-                                 i, h["side"], h["outcome"], h["address"], h["amount"])
+                        log.info("   %d. [%s] %s | YES %s / NO %s%s",
+                                 i, h["side"], h["address"], h["yes"], h["no"],
+                                 "  <- IKI TARAF" if h["both"] else "")
                 else:
                     state.holders_status = "bos"
                     log.info("[POLY BALINALARI] holder verisi bos (%s).", cid[:12])
@@ -955,6 +970,7 @@ DASHBOARD_HTML: str = """<!doctype html>
   .tag{font-size:11px;font-weight:700;padding:2px 8px;border-radius:6px}
   .tup{background:rgba(34,197,94,.18);color:var(--up)}
   .tdn{background:rgba(239,68,68,.18);color:var(--down)}
+  .twoside{background:rgba(245,158,11,.18);color:var(--warn)}
   .addr{font-family:ui-monospace,Consolas,monospace;font-size:12px}
   .empty{color:var(--mut);padding:14px 8px;text-align:center}
   footer{color:var(--mut);font-size:12px;text-align:center;padding:8px 0 24px}
@@ -1020,8 +1036,8 @@ DASHBOARD_HTML: str = """<!doctype html>
   </div>
   <div class="card span12">
     <h2>Polymarket Balinalari (top-5 holder) · <span id="hstat" class="sub"></span></h2>
-    <table><thead><tr><th>#</th><th>Yön</th><th>Cüzdan</th><th>İsim</th><th>Bakiye / Pay</th></tr></thead>
-    <tbody id="holders"><tr><td colspan="5" class="empty">veri bekleniyor</td></tr></tbody></table>
+    <table><thead><tr><th>#</th><th>Yön</th><th>Cüzdan</th><th>İsim</th><th>YES (Up)</th><th>NO (Down)</th></tr></thead>
+    <tbody id="holders"><tr><td colspan="6" class="empty">veri bekleniyor</td></tr></tbody></table>
   </div>
 </main>
 <footer>Yalniz izleme / arastirma araci — emir acmaz. Veri: Binance spot + Polymarket data-api.</footer>
@@ -1131,11 +1147,15 @@ async function tick(){
   document.getElementById('hstat').textContent=(s.holders_status||'')+
     (s.holders_market?(' · '+s.holders_market.slice(0,10)+'…'):'');
   const ht=document.getElementById('holders');
-  ht.innerHTML=(s.holders&&s.holders.length)?s.holders.map((h,i)=>
-    `<tr><td>${i+1}</td>`+
-    `<td><span class="tag ${h.side==='YES'?'tup':'tdn'}">${h.outcome||h.side||'?'}</span></td>`+
-    `<td class="addr">${h.address}</td><td>${h.name||''}</td><td>${fmt(h.amount)}</td></tr>`).join('')
-    :'<tr><td colspan="5" class="empty">veri yok (DNS engeli olabilir — bkz. README)</td></tr>';
+  ht.innerHTML=(s.holders&&s.holders.length)?s.holders.map((h,i)=>{
+    const cls=h.side==='BOTH'?'twoside':(h.side==='YES'?'tup':'tdn');
+    const lbl=h.side==='BOTH'?'⚌ İKİ TARAF':(h.side==='YES'?'YUKARI':'AŞAĞI');
+    const y=h.yes>0?('$'+fmt(h.yes,0)):'—', n=h.no>0?('$'+fmt(h.no,0)):'—';
+    return `<tr><td>${i+1}</td><td><span class="tag ${cls}">${lbl}</span></td>`+
+      `<td class="addr">${h.address}</td><td>${h.name||''}</td>`+
+      `<td style="color:var(--up)">${y}</td><td style="color:var(--down)">${n}</td></tr>`;
+  }).join('')
+    :'<tr><td colspan="6" class="empty">veri yok (DNS engeli olabilir — bkz. README)</td></tr>';
 }
 tick();setInterval(tick,750);
 </script>
