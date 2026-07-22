@@ -90,6 +90,8 @@ kopyalayıp düzenle (systemd `EnvironmentFile` veya `run.sh` otomatik yükler).
 | `ENTRY_WINDOW_SEC` | `60` | Yalnız pencerenin son N saniyesinde giriş |
 | `REVERSAL_STAT_MIN` | `0.5` | Giriş için min dönüş istatistiği (0..1) |
 | `REVERSAL_LOOKBACK_SEC` | `60` | Dönüş istatistiği hesap penceresi |
+| `PAPER_STAKE_USDC` | `10` | Net PnL için çağrı başına varsayımsal $ notional |
+| `PRICE_POLL_SEC` | `10` | Canlı YES/NO (gamma) fiyat yoklama aralığı |
 | `PAPER_REQUIRE_WHALE` | `false` | `true`: güçlü sinyal için taze balina duvarı şartı |
 | `HOLDERS_ENABLED` | `true` | Holder takibini aç/kapat |
 | `HOLDERS_POLL_SEC` | `60.0` | Holder + market çözüm aralığı |
@@ -136,8 +138,15 @@ fill değil — bunun için CLOB fiyat feed'i gerekir, kardeş
 - İsabet = çağrı == market sonucu. **Aynı markette YES ve NO aynı sonucun iki
   yüzüdür → ikisi birden kaybedemez** (önceki "yön-proxy"in kusuru buydu).
 
-Ölçüt tek: **isabet (%)**. Kararsız kaldığında (pencere açılışı yakalanamadıysa,
-ör. bot pencere ortasında başladıysa) o pencerede çağrı açılmaz.
+**Net PnL:** Her çağrı için varsayımsal `PAPER_STAKE_USDC` ($10) notional. Giriş
+fiyatı = o anki **canlı gamma outcome fiyatı** (`shares = stake / fiyat`).
+Pencere kapanışında kazanan taraf $1'e çözer: **kazanç → `+shares·(1−fiyat)`**,
+kayıp → `−stake`. Böylece ucuz tarafı (ör. 30¢) alıp kazanmak, stake'in katı
+kâr verir — reversal'ın "ucuz kontratı topla" avantajını ölçer. Fiyat o an
+gamma'dan gelmezse o çağrı **hit-rate'e sayılır ama net PnL'e katılmaz**.
+
+Ölçütler: **isabet (%)** ve **net PnL ($)**. Kararsız kaldığında (pencere açılışı
+yakalanamadıysa, ör. bot pencere ortasında başladıysa) o pencerede çağrı açılmaz.
 
 ## Kapsam dışı
 

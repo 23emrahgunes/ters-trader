@@ -88,6 +88,10 @@ WHALE_CONFIRM_SEC: float = _env_f("WHALE_CONFIRM_SEC", 5.0)
 ENTRY_WINDOW_SEC: float = _env_f("ENTRY_WINDOW_SEC", 60.0)            # yalniz pencerenin son N sn'si
 REVERSAL_LOOKBACK_SEC: float = _env_f("REVERSAL_LOOKBACK_SEC", 60.0)  # istatistik penceresi
 REVERSAL_STAT_MIN: float = _env_f("REVERSAL_STAT_MIN", 0.5)           # giris icin min oran (0..1)
+# Net PnL: her cagri icin varsayimsal $ notional; giris fiyati = o anki gamma
+# outcome fiyati (canli). Kazanan $1'e cozer. Fiyat yoksa o cagri PnL'e katilmaz.
+PAPER_STAKE_USDC: float = _env_f("PAPER_STAKE_USDC", 10.0)
+PRICE_POLL_SEC: float = _env_f("PRICE_POLL_SEC", 10.0)                # gamma fiyat yoklama araligi
 
 HOLDERS_POLL_SEC: float = _env_f("HOLDERS_POLL_SEC", 60.0)
 HOLDERS_ENABLED: bool = _env_b("HOLDERS_ENABLED", True)
@@ -162,6 +166,10 @@ class ScannerState:
     price_to_beat: Optional[float] = None
     p2b_source: str = ""
     window_ts_cur: int = 0
+    # Canli Polymarket kontrat fiyatlari (gamma outcomePrices) — net PnL girisi
+    up_price: Optional[float] = None
+    down_price: Optional[float] = None
+    price_window_ts: int = 0
     # Binance-tabanli pencere acilisi (RTDS yoksa yedek "price-to-beat")
     win_open_binance: Optional[float] = None
     win_open_ts: int = 0
@@ -284,6 +292,10 @@ class ScannerState:
             side = "YES" if dom == "+" else "NO"
         else:  # reversal (varsayilan)
             side = "NO" if dom == "+" else "YES"
+        # Giris kontrat fiyati (o anki gamma outcome fiyati) -> net PnL girisi.
+        cprice = None
+        if self.price_window_ts == win:
+            cprice = self.up_price if side == "YES" else self.down_price
         self.paper_seq += 1
         self.paper_last_window = win
         self.paper_open = {
@@ -298,11 +310,13 @@ class ScannerState:
             "sec_left_at_entry": round(sec_left, 1),
             "open_price": round(open_price, 2),
             "source": source,
+            "entry_cprice": round(cprice, 4) if cprice else None,
         }
         log.warning(
             "\U0001F4BC [PAPER CAGRI #%d] pencere %d | son %.0fsn | donus_ist=%.2f dom=%s (%s) -> %s "
-            "| acilis %.2f (%s) | kapanista cozulecek",
-            self.paper_seq, win, sec_left, stat, dom, PAPER_DIRECTION, side, open_price, source,
+            "@ %s | acilis %.2f (%s)",
+            self.paper_seq, win, sec_left, stat, dom, PAPER_DIRECTION, side,
+            f"{cprice:.3f}c" if cprice else "fiyat yok", open_price, source,
         )
 
     def settle_paper_if_due(self, now: float) -> None:
@@ -317,15 +331,20 @@ class ScannerState:
         resolved = "YES" if close_price > open_price else "NO"  # UP=YES / DOWN=NO
         win = p["side"] == resolved
         margin = round(close_price - open_price, 2)  # +: market yukari cozdu
+        # Net PnL: stake/giris_fiyati kadar pay al; kazanan $1'e cozer.
+        pnl = None
+        ep = p.get("entry_cprice")
+        if ep and ep > 0:
+            shares = PAPER_STAKE_USDC / ep
+            pnl = round(shares * ((1.0 if win else 0.0) - ep), 2)
         trade = {**p, "close_price": round(close_price, 2), "resolved": resolved,
-                 "margin": margin, "win": win, "settled_ts": now}
+                 "margin": margin, "win": win, "pnl": pnl, "settled_ts": now}
         self.paper_trades.appendleft(trade)
         self.paper_open = None
         log.warning(
-            "\U0001F4BC [PAPER SONUC #%d] cagri %s | market %s cozdu (acilis %.2f -> kapanis %.2f, "
-            "marj %+.2f) | %s",
-            trade["id"], p["side"], resolved, open_price, close_price, margin,
-            "ISABET" if win else "ISKA",
+            "\U0001F4BC [PAPER SONUC #%d] cagri %s @ %s | market %s cozdu | marj %+.2f | %s | PnL %s",
+            trade["id"], p["side"], f"{ep:.3f}c" if ep else "fiyatsiz", resolved, margin,
+            "ISABET" if win else "ISKA", f"{pnl:+.2f}$" if pnl is not None else "—",
         )
 
     def paper_summary(self) -> dict:
@@ -348,6 +367,8 @@ class ScannerState:
                 "prov": prov,
             }
         stat, dom = self.reversal_stat(time.time())
+        pnls = [t["pnl"] for t in trades if t.get("pnl") is not None]
+        net_pnl = round(sum(pnls), 2) if pnls else None
         return {
             "enabled": PAPER_ENABLED,
             "strong_threshold": STRONG_OBI_THRESHOLD,
@@ -357,6 +378,11 @@ class ScannerState:
             "lookback_sec": REVERSAL_LOOKBACK_SEC,
             "rev_stat": round(stat, 3),
             "rev_side": dom,
+            "stake": PAPER_STAKE_USDC,
+            "net_pnl": net_pnl,
+            "priced_n": len(pnls),
+            "up_price": self.up_price,
+            "down_price": self.down_price,
             "open": op,
             "n": n,
             "wins": wins,
@@ -811,6 +837,62 @@ def _resolve_market(win_ts: int) -> tuple[Optional[str], Optional[list]]:
     return None, None
 
 
+def _fetch_outcome_prices(win_ts: int) -> tuple[Optional[float], Optional[float]]:
+    """Aktif market'in canli (up_price, down_price) degerlerini gamma'dan ceker.
+
+    Once outcomePrices (["0.55","0.45"] tarzi), yoksa bestBid/bestAsk ortasi.
+    outcomes sirasi [Up, Down] -> index 0 up, 1 down.
+    """
+    slug = f"btc-updown-5m-{win_ts}"
+    resp = requests.get(GAMMA_URL + slug, headers=HTTP_HEADERS, timeout=3)
+    resp.raise_for_status()
+    markets = resp.json()
+    if not (isinstance(markets, list) and markets and isinstance(markets[0], dict)):
+        return None, None
+    m = markets[0]
+    prices = m.get("outcomePrices")
+    if isinstance(prices, str):
+        try:
+            prices = json.loads(prices)
+        except (json.JSONDecodeError, TypeError):
+            prices = None
+    if isinstance(prices, list) and len(prices) >= 2:
+        try:
+            return float(prices[0]), float(prices[1])
+        except (TypeError, ValueError):
+            pass
+    # yedek: bestBid/bestAsk ortasi (tek fiyat -> up; down = 1-up)
+    try:
+        bid, ask = float(m.get("bestBid")), float(m.get("bestAsk"))
+        up = (bid + ask) / 2.0
+        if 0.0 < up < 1.0:
+            return up, round(1.0 - up, 4)
+    except (TypeError, ValueError):
+        pass
+    return None, None
+
+
+async def poly_price_loop(state: ScannerState, stop: asyncio.Event) -> None:
+    """Aktif market'in canli YES/NO fiyatini periyodik ceker (net PnL girisi)."""
+    if POLY_CONDITION_ID:
+        return  # sabit conditionId modunda slug bilinmez; fiyat feed'i atlanir
+    while not stop.is_set():
+        try:
+            win = window_ts(time.time())
+            up, down = await asyncio.to_thread(_fetch_outcome_prices, win)
+            if up is not None:
+                state.up_price, state.down_price, state.price_window_ts = up, down, win
+        except requests.exceptions.RequestException:
+            pass  # graceful — fiyat gelmezse PnL o cagri icin bos kalir
+        except Exception:
+            log.exception("poly fiyat dongusunde beklenmeyen hata")
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=PRICE_POLL_SEC)
+            return
+        except asyncio.TimeoutError:
+            pass
+
+
 async def poly_holders_loop(state: ScannerState, stop: asyncio.Event) -> None:
     """Her HOLDERS_POLL_SEC'te aktif market'in top-5 holder'ini arka planda listeler.
 
@@ -1019,9 +1101,10 @@ DASHBOARD_HTML: str = """<!doctype html>
     <div style="display:flex;gap:34px;margin:14px 2px 6px;flex-wrap:wrap">
       <div><div class="sub">Cagri</div><div class="big mono" id="pN">0</div></div>
       <div><div class="sub">Isabet</div><div class="big mono" id="pHit">—</div></div>
+      <div><div class="sub">Net PnL (stake $<span id="pStake">10</span>/cagri)</div><div class="big mono" id="pPnl">—</div></div>
       <div><div class="sub">Son 60sn donus ist. (esik <span id="statMin">50</span>%)</div><div class="big mono" id="pStat">—</div></div>
     </div>
-    <table><thead><tr><th>Saat</th><th>Cagri</th><th>Market</th><th>Acilis→Kapanis</th><th>Marj ($)</th><th>Isabet</th></tr></thead>
+    <table><thead><tr><th>Saat</th><th>Cagri</th><th>Market</th><th>Giris ¢</th><th>Isabet</th><th>PnL ($)</th></tr></thead>
     <tbody id="paperTrades"><tr><td colspan="6" class="empty">henüz cagri yok</td></tr></tbody></table>
   </div>
   <div class="card span6">
@@ -1116,6 +1199,11 @@ async function tick(){
   } else { po.className='banner'; po.textContent='açık çağrı yok — son dakika dönüş sinyali bekleniyor'; }
   document.getElementById('pN').textContent=P.n||0;
   document.getElementById('pHit').textContent=P.hit_rate==null?'—':(P.hit_rate+'%');
+  document.getElementById('pStake').textContent=fmt(P.stake||10,0);
+  const pPnl=document.getElementById('pPnl');
+  if(P.net_pnl==null){pPnl.textContent='—';pPnl.style.color='var(--mut)';}
+  else{pPnl.textContent=(P.net_pnl>=0?'+':'')+fmt(P.net_pnl)+' $';
+       pPnl.style.color=P.net_pnl>=0?'var(--up)':'var(--down)';}
   const pStat=document.getElementById('pStat');
   const rv=P.rev_stat;
   pStat.textContent=(rv==null)?'—':(Math.round(rv*100)+'%'+(P.rev_side?(' '+(P.rev_side==='+'?'alıcı':'satıcı')):''));
@@ -1125,9 +1213,9 @@ async function tick(){
     `<tr><td>${hhmmss(t.settled_ts)}</td>`+
     `<td><span class="tag ${t.side==='YES'?'tup':'tdn'}">${t.side}</span></td>`+
     `<td><span class="tag ${t.resolved==='YES'?'tup':'tdn'}">${t.resolved}</span></td>`+
-    `<td>$${fmt(t.open_price)} → $${fmt(t.close_price)}</td>`+
-    `<td style="color:${t.margin>=0?'var(--up)':'var(--down)'}">${(t.margin>=0?'+':'')+fmt(t.margin)}</td>`+
-    `<td>${t.win?'✅ ISABET':'❌ ISKA'}</td></tr>`).join('')
+    `<td>${t.entry_cprice==null?'—':(Math.round(t.entry_cprice*100)+'¢')}</td>`+
+    `<td>${t.win?'✅ ISABET':'❌ ISKA'}</td>`+
+    `<td style="color:${(t.pnl||0)>=0?'var(--up)':'var(--down)'}">${t.pnl==null?'—':((t.pnl>=0?'+':'')+fmt(t.pnl))}</td></tr>`).join('')
     :'<tr><td colspan="6" class="empty">henüz çağrı yok</td></tr>';
 
   // Alarmlar
@@ -1192,6 +1280,7 @@ async def main() -> None:
         await asyncio.gather(
             binance_ws_loop(state=STATE, stop=stop),
             rtds_ws_loop(state=STATE, stop=stop),
+            poly_price_loop(state=STATE, stop=stop),
             poly_holders_loop(state=STATE, stop=stop),
             dashboard_server(stop=stop),
         )
