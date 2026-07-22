@@ -81,6 +81,13 @@ STRONG_OBI_THRESHOLD: float = _env_f("STRONG_OBI_THRESHOLD", 0.80)
 PAPER_DIRECTION: str = _env("PAPER_DIRECTION", "reversal").lower()  # reversal | momentum
 PAPER_REQUIRE_WHALE: bool = _env_b("PAPER_REQUIRE_WHALE", False)
 WHALE_CONFIRM_SEC: float = _env_f("WHALE_CONFIRM_SEC", 5.0)
+# Giris SON DAKIKAYA birakilir + son dakikada "donus istatistigi" yeterli olmali.
+# Donus istatistigi = son REVERSAL_LOOKBACK_SEC icinde |OBI|>=guclu esik olan tick'lerin
+# DOMINANT taraftaki orani (0..1). Yuksek = surekli tek-yonlu asiri baski birikmis
+# (yay gerilmis) -> reversal olgun. Sadece bu oran >= REVERSAL_STAT_MIN ise girilir.
+ENTRY_WINDOW_SEC: float = _env_f("ENTRY_WINDOW_SEC", 60.0)            # yalniz pencerenin son N sn'si
+REVERSAL_LOOKBACK_SEC: float = _env_f("REVERSAL_LOOKBACK_SEC", 60.0)  # istatistik penceresi
+REVERSAL_STAT_MIN: float = _env_f("REVERSAL_STAT_MIN", 0.5)           # giris icin min oran (0..1)
 
 HOLDERS_POLL_SEC: float = _env_f("HOLDERS_POLL_SEC", 60.0)
 HOLDERS_ENABLED: bool = _env_b("HOLDERS_ENABLED", True)
@@ -161,6 +168,8 @@ class ScannerState:
     # Rolling gecmis (dashboard tablolari)
     alarms: deque = field(default_factory=lambda: deque(maxlen=25))
     whales: deque = field(default_factory=lambda: deque(maxlen=25))
+    # OBI zaman serisi (son dakika donus istatistigi icin): (ts, obi)
+    obi_hist: deque = field(default_factory=lambda: deque(maxlen=2000))
     # Paper trade (pencere-cozumu): pencere basina tek "cagri" + kapali gecmis
     paper_open: Optional[dict] = None
     paper_trades: deque = field(default_factory=lambda: deque(maxlen=25))
@@ -229,25 +238,52 @@ class ScannerState:
             return self.poly_btc or None
         return self.clean_btc_usd
 
+    def push_obi(self, obi: float, now: float) -> None:
+        """OBI'yi zaman serisine ekler (son dakika donus istatistigi icin)."""
+        self.obi_hist.append((now, obi))
+
+    def reversal_stat(self, now: float) -> tuple[float, Optional[str]]:
+        """Son REVERSAL_LOOKBACK_SEC penceresinde donus istatistigi.
+
+        Doner: (oran, dominant_taraf). oran = |OBI|>=guclu esik olan tick'lerin
+        DOMINANT taraftaki orani (0..1). Yetersiz veri -> (0.0, None).
+        """
+        lb = now - REVERSAL_LOOKBACK_SEC
+        recent = [o for (t, o) in self.obi_hist if t >= lb]
+        if len(recent) < 5:
+            return 0.0, None
+        strong = [o for o in recent if abs(o) >= STRONG_OBI_THRESHOLD]
+        if not strong:
+            return 0.0, None
+        pos = sum(1 for o in strong if o > 0)
+        neg = len(strong) - pos
+        dom = "+" if pos >= neg else "-"
+        same_side = pos if dom == "+" else neg
+        return same_side / len(recent), dom
+
     def maybe_open_paper(self, obi: float, now: float) -> None:
-        """Guclu sinyalde, aktif 5dk pencere icin TEK 'cagri' acar (reversal/momentum)."""
+        """SON DAKIKADA + donus istatistigi yeterliyse pencere icin TEK cagri acar."""
         if not PAPER_ENABLED or self.paper_open is not None:
-            return
-        if abs(obi) < STRONG_OBI_THRESHOLD:
             return
         win = window_ts(now)
         if win == self.paper_last_window:
             return  # bu pencerede zaten cagri acildi (tek pozisyon/market)
+        sec_left = win + WINDOW_SEC - now
+        if sec_left > ENTRY_WINDOW_SEC:
+            return  # henuz son dakikaya girilmedi
+        stat, dom = self.reversal_stat(now)
+        if dom is None or stat < REVERSAL_STAT_MIN:
+            return  # son dakikada donus istatistigi yetersiz
         if PAPER_REQUIRE_WHALE and not self._whale_fresh(now):
             return
         open_price, source = self._window_open(win)
         if open_price is None:
-            return  # pencere acilisi henuz bilinmiyor (gec katilim) -> puanlanamaz, acma
-        # Yon haritasi: reversal -> baskinin TERSI; momentum -> baski yonu.
+            return  # pencere acilisi bilinmiyor (gec katilim) -> puanlanamaz, acma
+        # Yon: reversal -> dominant baskinin TERSI; momentum -> baski yonu.
         if PAPER_DIRECTION == "momentum":
-            side = "YES" if obi > 0 else "NO"
+            side = "YES" if dom == "+" else "NO"
         else:  # reversal (varsayilan)
-            side = "NO" if obi > 0 else "YES"
+            side = "NO" if dom == "+" else "YES"
         self.paper_seq += 1
         self.paper_last_window = win
         self.paper_open = {
@@ -256,14 +292,17 @@ class ScannerState:
             "side": side,
             "dir_mode": PAPER_DIRECTION,
             "entry_obi": round(obi, 3),
+            "entry_stat": round(stat, 3),
+            "dom": dom,
             "entry_ts": now,
+            "sec_left_at_entry": round(sec_left, 1),
             "open_price": round(open_price, 2),
             "source": source,
         }
         log.warning(
-            "\U0001F4BC [PAPER CAGRI #%d] pencere %d | OBI=%+.3f (%s) -> %s | acilis %.2f (%s) "
-            "| kapanista cozulecek",
-            self.paper_seq, win, obi, PAPER_DIRECTION, side, open_price, source,
+            "\U0001F4BC [PAPER CAGRI #%d] pencere %d | son %.0fsn | donus_ist=%.2f dom=%s (%s) -> %s "
+            "| acilis %.2f (%s) | kapanista cozulecek",
+            self.paper_seq, win, sec_left, stat, dom, PAPER_DIRECTION, side, open_price, source,
         )
 
     def settle_paper_if_due(self, now: float) -> None:
@@ -308,10 +347,16 @@ class ScannerState:
                 "sec_left": round(max(0.0, p["window_ts"] + WINDOW_SEC - time.time()), 1),
                 "prov": prov,
             }
+        stat, dom = self.reversal_stat(time.time())
         return {
             "enabled": PAPER_ENABLED,
             "strong_threshold": STRONG_OBI_THRESHOLD,
             "direction": PAPER_DIRECTION,
+            "entry_window_sec": ENTRY_WINDOW_SEC,
+            "stat_min": REVERSAL_STAT_MIN,
+            "lookback_sec": REVERSAL_LOOKBACK_SEC,
+            "rev_stat": round(stat, 3),
+            "rev_side": dom,
             "open": op,
             "n": n,
             "wins": wins,
@@ -421,6 +466,7 @@ def find_whale_wall(
 def evaluate_reversal(state: ScannerState, obi: float) -> None:
     """OBI esigi asilirsa terse donus alarmi uretir (debounce'lu)."""
     now = time.time()
+    state.push_obi(obi, now)  # son dakika donus istatistigi icin zaman serisi
     clean = state.clean_btc_usd
     price_txt = f"{clean:,.2f} USD" if clean is not None else "parite bekliyor"
 
@@ -919,12 +965,12 @@ DASHBOARD_HTML: str = """<!doctype html>
     <div class="banner" id="banner">Sinyal bekleniyor — OBI esik dahilinde.</div>
   </div>
   <div class="card span12">
-    <h2>\U0001F4BC Paper Trade — pencere cozumu (|OBI| &ge; <span id="strTxt">0.80</span> · <span id="pDir">reversal</span> · sanal)</h2>
-    <div class="banner" id="paperOpen">acik cagri yok — guclu sinyal bekleniyor</div>
+    <h2>\U0001F4BC Paper Trade — pencere cozumu · son <span id="entWin">60</span>sn girisi · |OBI| &ge; <span id="strTxt">0.80</span> · <span id="pDir">reversal</span> · sanal</h2>
+    <div class="banner" id="paperOpen">acik cagri yok — son dakika donus sinyali bekleniyor</div>
     <div style="display:flex;gap:34px;margin:14px 2px 6px;flex-wrap:wrap">
       <div><div class="sub">Cagri</div><div class="big mono" id="pN">0</div></div>
       <div><div class="sub">Isabet</div><div class="big mono" id="pHit">—</div></div>
-      <div><div class="sub">Yon modu</div><div class="big mono" id="pDir2">—</div></div>
+      <div><div class="sub">Son 60sn donus ist. (esik <span id="statMin">50</span>%)</div><div class="big mono" id="pStat">—</div></div>
     </div>
     <table><thead><tr><th>Saat</th><th>Cagri</th><th>Market</th><th>Acilis→Kapanis</th><th>Marj ($)</th><th>Isabet</th></tr></thead>
     <tbody id="paperTrades"><tr><td colspan="6" class="empty">henüz cagri yok</td></tr></tbody></table>
@@ -1008,18 +1054,23 @@ async function tick(){
   const P=s.paper||{};
   document.getElementById('strTxt').textContent=P.strong_threshold;
   document.getElementById('pDir').textContent=P.direction||'';
-  document.getElementById('pDir2').textContent=P.direction||'—';
+  document.getElementById('entWin').textContent=Math.round(P.entry_window_sec||60);
+  document.getElementById('statMin').textContent=Math.round((P.stat_min||0)*100);
   const po=document.getElementById('paperOpen');
   if(P.open){
     const o=P.open, pr=o.prov;
     po.className='banner '+(pr?(pr.win?'yes':'no'):(o.side==='YES'?'yes':'no'));
-    po.innerHTML=`AÇIK ÇAĞRI: <b>${o.side}</b> (pencere ${o.window_ts}, OBI ${(o.entry_obi>=0?'+':'')+fmt(o.entry_obi,3)}) · `+
+    po.innerHTML=`AÇIK ÇAĞRI: <b>${o.side}</b> (pencere ${o.window_ts}, dönüş ist. ${Math.round((o.entry_stat||0)*100)}%, OBI ${(o.entry_obi>=0?'+':'')+fmt(o.entry_obi,3)}) · `+
       `açılış $${fmt(o.open_price)} (${o.source}) · `+
       (pr?`şu an <b>${pr.resolved}</b> çözer → ${pr.win?'✅ isabet':'❌ ıska'} (marj ${(pr.margin>=0?'+':'')+fmt(pr.margin)} $) · `:'')+
       `kapanışa ${Math.round(o.sec_left)} sn`;
-  } else { po.className='banner'; po.textContent='açık çağrı yok — güçlü sinyal bekleniyor'; }
+  } else { po.className='banner'; po.textContent='açık çağrı yok — son dakika dönüş sinyali bekleniyor'; }
   document.getElementById('pN').textContent=P.n||0;
   document.getElementById('pHit').textContent=P.hit_rate==null?'—':(P.hit_rate+'%');
+  const pStat=document.getElementById('pStat');
+  const rv=P.rev_stat;
+  pStat.textContent=(rv==null)?'—':(Math.round(rv*100)+'%'+(P.rev_side?(' '+(P.rev_side==='+'?'alıcı':'satıcı')):''));
+  pStat.style.color=(rv!=null&&rv>=(P.stat_min||0))?'var(--up)':'var(--mut)';
   const pt=document.getElementById('paperTrades');
   pt.innerHTML=(P.trades&&P.trades.length)?P.trades.map(t=>
     `<tr><td>${hhmmss(t.settled_ts)}</td>`+

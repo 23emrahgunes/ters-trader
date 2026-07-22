@@ -22,12 +22,14 @@ gecikmesinden önce uyarır.
    RTDS akışından pencere sınırından sonraki ilk tick (`first_after`) ile
    yakalanır — Polymarket'in resmi `openPrice`'ıyla bit-bit aynı. Canlı fiyat −
    açılış = **gap** (▲ yukarı / ▼ aşağı), pencerede kalan süreyle birlikte.
-7. **💼 Paper trade (pencere çözümü · SANAL)** — `|OBI| ≥ 0.80` güçlü sinyalde,
-   aktif 5dk market için **pencere başına TEK çağrı** açar ve **pencere
-   kapanışında gerçek market çözümüne** göre puanlar: market UP çözer ⇔ kapanış >
-   açılış (price-to-beat). Yön haritası `reversal` (varsayılan: +OBI→NO/aşağı,
-   −OBI→YES/yukarı) ya da `momentum`. Ölçüt: **isabet (%)**. Aynı markette YES/NO
-   aynı sonucun iki yüzü — ikisi birden kaybedemez. **Gerçek emir yok.**
+7. **💼 Paper trade (pencere çözümü · son dakika girişi · SANAL)** — giriş
+   **pencerenin son `ENTRY_WINDOW_SEC` (60) saniyesine** bırakılır ve ancak o an
+   **dönüş istatistiği** (son 60 sn'de `|OBI| ≥ güçlü eşik` olan tick'lerin
+   dominant taraftaki oranı) `REVERSAL_STAT_MIN`'i aşarsa açılır. Aktif 5dk
+   market için **pencere başına TEK çağrı**; **pencere kapanışında gerçek market
+   çözümüne** göre puanlanır (market UP ⇔ kapanış > açılış/price-to-beat). Yön
+   `reversal` (varsayılan: dominant +OBI→NO, −OBI→YES) ya da `momentum`. Ölçüt:
+   **isabet (%)**. Aynı markette YES/NO aynı sonucun iki yüzü. **Gerçek emir yok.**
 8. **Polymarket balinaları** — data-api'den top-5 holder her 60 sn arka planda
    (opsiyonel; hata/engel botu çökertmez).
 
@@ -85,6 +87,9 @@ kopyalayıp düzenle (systemd `EnvironmentFile` veya `run.sh` otomatik yükler).
 | `ALARM_DEBOUNCE_SEC` | `10.0` | Aynı yön için tekrar alarm bekleme |
 | `PAPER_ENABLED` | `true` | Paper trade katmanını aç/kapat |
 | `PAPER_DIRECTION` | `reversal` | `reversal` (+OBI→NO) veya `momentum` (+OBI→YES) |
+| `ENTRY_WINDOW_SEC` | `60` | Yalnız pencerenin son N saniyesinde giriş |
+| `REVERSAL_STAT_MIN` | `0.5` | Giriş için min dönüş istatistiği (0..1) |
+| `REVERSAL_LOOKBACK_SEC` | `60` | Dönüş istatistiği hesap penceresi |
 | `PAPER_REQUIRE_WHALE` | `false` | `true`: güçlü sinyal için taze balina duvarı şartı |
 | `HOLDERS_ENABLED` | `true` | Holder takibini aç/kapat |
 | `HOLDERS_POLL_SEC` | `60.0` | Holder + market çözüm aralığı |
@@ -116,8 +121,13 @@ fill değil — bunun için CLOB fiyat feed'i gerekir, kardeş
 `reversal-trading/paper_executor.py` bunu yapıyor).
 
 **Model:**
-- Güçlü sinyalde (`|OBI| ≥ STRONG_OBI_THRESHOLD`) aktif 5dk market için **pencere
-  başına tek çağrı** açılır (`window_ts` dedup — aynı markette ikinci/zıt çağrı yok).
+- **Giriş son dakikada:** çağrı yalnızca pencerenin son `ENTRY_WINDOW_SEC` (60)
+  saniyesinde açılabilir. O anda **dönüş istatistiği** — son `REVERSAL_LOOKBACK_SEC`
+  (60) sn'de `|OBI| ≥ STRONG_OBI_THRESHOLD` olan tick'lerin **dominant taraftaki
+  oranı** (0..1) — `REVERSAL_STAT_MIN`'i (0.5) aşmalı. Yani "son 1 dk boyunca
+  sürekli tek-yönlü aşırı baskı biriktiyse (yay gerildi) gir" mantığı.
+- Aktif 5dk market için **pencere başına tek çağrı** (`window_ts` dedup — aynı
+  markette ikinci/zıt çağrı yok).
 - Yön: `PAPER_DIRECTION=reversal` (varsayılan) → baskının **tersi** (+OBI aşırı
   alıcı = tepe → `NO`/aşağı; −OBI → `YES`/yukarı). `momentum` → baskı yönü.
 - **Pencere kapanışında gerçek market çözümüne** göre puanlanır: market `YES` (UP)
