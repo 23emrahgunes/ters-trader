@@ -246,6 +246,30 @@ class ScannerState:
             return self.poly_btc or None
         return self.clean_btc_usd
 
+    def current_resolution(self) -> Optional[dict]:
+        """Aktif pencerenin ANLIK cozumu: su an kapansa market hangi tarafi cozer.
+
+        resolved = YES (yukari) ise kapanis > acilis(price-to-beat). Balinalarin
+        kazanip kaybettigini bununla kiyaslariz. Acilis/kapanis yoksa None.
+        """
+        now = time.time()
+        win = window_ts(now)
+        open_price, source = self._window_open(win)
+        if open_price is None:
+            return None
+        close_price = self._window_close(source)
+        if close_price is None:
+            return None
+        resolved = "YES" if close_price > open_price else "NO"
+        return {
+            "resolved": resolved,
+            "open": round(open_price, 2),
+            "close": round(close_price, 2),
+            "margin": round(close_price - open_price, 2),
+            "source": source,
+            "sec_left": round(max(0.0, win + WINDOW_SEC - now), 1),
+        }
+
     def push_obi(self, obi: float, now: float) -> None:
         """OBI'yi zaman serisine ekler (son dakika donus istatistigi icin)."""
         self.obi_hist.append((now, obi))
@@ -428,6 +452,7 @@ class ScannerState:
             "holders": self.holders,
             "holders_status": self.holders_status,
             "holders_market": self.holders_market,
+            "market_now": self.current_resolution(),
             "server_time": time.time(),
         }
 
@@ -1118,8 +1143,8 @@ DASHBOARD_HTML: str = """<!doctype html>
     <tbody id="whales"><tr><td colspan="4" class="empty">henüz duvar yok</td></tr></tbody></table>
   </div>
   <div class="card span12">
-    <h2>Polymarket Balinalari (top-5 holder) · <span id="hstat" class="sub"></span></h2>
-    <table><thead><tr><th>#</th><th>Yön</th><th>Cüzdan</th><th>İsim</th><th>YES (Up)</th><th>NO (Down)</th></tr></thead>
+    <h2>Polymarket Balinalari (top-5 holder) · <span id="hstat" class="sub"></span> <span id="hmkt" class="sub"></span></h2>
+    <table><thead><tr><th>#</th><th>Yön</th><th>Cüzdan</th><th>İsim</th><th>YES (Up)</th><th>NO (Down)</th><th>Durum (kapanışa göre)</th></tr></thead>
     <tbody id="holders"><tr><td colspan="6" class="empty">veri bekleniyor</td></tr></tbody></table>
   </div>
 </main>
@@ -1232,18 +1257,30 @@ async function tick(){
     :'<tr><td colspan="4" class="empty">henüz duvar yok</td></tr>';
 
   // Holders
+  const mkt=s.market_now;
   document.getElementById('hstat').textContent=(s.holders_status||'')+
     (s.holders_market?(' · '+s.holders_market.slice(0,10)+'…'):'');
+  const hmkt=document.getElementById('hmkt');
+  if(mkt){
+    hmkt.textContent='· market şu an '+(mkt.resolved==='YES'?'▲ YUKARI':'▼ AŞAĞI')+' çözüyor ('+Math.round(mkt.sec_left)+' sn)';
+    hmkt.style.color=mkt.resolved==='YES'?'var(--up)':'var(--down)';
+  } else { hmkt.textContent='· market yönü bekleniyor'; hmkt.style.color='var(--mut)'; }
+  const res=mkt?mkt.resolved:null;
   const ht=document.getElementById('holders');
   ht.innerHTML=(s.holders&&s.holders.length)?s.holders.map((h,i)=>{
     const cls=h.side==='BOTH'?'twoside':(h.side==='YES'?'tup':'tdn');
     const lbl=h.side==='BOTH'?'⚌ İKİ TARAF':(h.side==='YES'?'YUKARI':'AŞAĞI');
     const y=h.yes>0?('$'+fmt(h.yes,0)):'—', n=h.no>0?('$'+fmt(h.no,0)):'—';
+    const eff=h.yes>=h.no?'YES':'NO';  // etkin (buyuk) taraf
+    let st='—', sc='var(--mut)';
+    if(res){const w=eff===res; sc=w?'var(--up)':'var(--down)';
+      st=h.side==='BOTH'?(w?'net kazanıyor':'net kaybediyor'):(w?'✅ kazanıyor':'❌ kaybediyor');}
     return `<tr><td>${i+1}</td><td><span class="tag ${cls}">${lbl}</span></td>`+
       `<td class="addr">${h.address}</td><td>${h.name||''}</td>`+
-      `<td style="color:var(--up)">${y}</td><td style="color:var(--down)">${n}</td></tr>`;
+      `<td style="color:var(--up)">${y}</td><td style="color:var(--down)">${n}</td>`+
+      `<td style="color:${sc}">${st}</td></tr>`;
   }).join('')
-    :'<tr><td colspan="6" class="empty">veri yok (DNS engeli olabilir — bkz. README)</td></tr>';
+    :'<tr><td colspan="7" class="empty">veri yok (DNS engeli olabilir — bkz. README)</td></tr>';
 }
 tick();setInterval(tick,750);
 </script>

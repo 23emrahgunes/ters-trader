@@ -30,8 +30,10 @@ gecikmesinden önce uyarır.
    çözümüne** göre puanlanır (market UP ⇔ kapanış > açılış/price-to-beat). Yön
    `reversal` (varsayılan: dominant +OBI→NO, −OBI→YES) ya da `momentum`. Ölçüt:
    **isabet (%)**. Aynı markette YES/NO aynı sonucun iki yüzü. **Gerçek emir yok.**
-8. **Polymarket balinaları** — data-api'den top-5 holder her 60 sn arka planda
-   (opsiyonel; hata/engel botu çökertmez).
+8. **Polymarket balinaları** — data-api'den top-5 holder her 60 sn arka planda,
+   cüzdan bazında YES/NO payıyla, **iki taraf** (hedge/MM) işaretli. Ayrıca
+   markete ait **anlık çözüme** göre her balina **kazanıyor/kaybediyor** etiketi
+   (kapanış > açılış ⇒ YUKARI). (Opsiyonel; hata/engel botu çökertmez.)
 
 Tüm akımlar (Binance combined + RTDS) ayrı WebSocket'lerde asenkron dinlenir ve
 birbirini bloklamaz.
