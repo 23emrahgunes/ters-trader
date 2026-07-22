@@ -94,7 +94,7 @@ kopyalayıp düzenle (systemd `EnvironmentFile` veya `run.sh` otomatik yükler).
 | `REVERSAL_LOOKBACK_SEC` | `60` | Dönüş istatistiği hesap penceresi |
 | `PAPER_STAKE_USDC` | `10` | Net PnL için çağrı başına varsayımsal $ notional |
 | `PRICE_POLL_SEC` | `10` | Canlı YES/NO (gamma) fiyat yoklama aralığı |
-| `ALARM_ENTRY_MIN` | `10` | Bu pencerede ≥ bu kadar alarm → son dakikada giriş tetikler (0=kapalı) |
+| `ALARM_ENTRY_MIN` | `0` | Alarm-sayısı giriş tetiği (0=kapalı/varsayılan; negatif sonuç verdi) |
 | `WHALE_FLOW_SEC` | `30` | Balina akış penceresi (sn) |
 | `WHALE_MIN_USD` | `10000` | Bir işlemin "balina" sayılma USD eşiği |
 | `WHALE_NET_MIN_USD` | `50000` | Balina tetiği için gereken net akış ($) |
@@ -135,9 +135,10 @@ fill değil — bunun için CLOB fiyat feed'i gerekir, kardeş
   1. **Dönüş istatistiği** — son `REVERSAL_LOOKBACK_SEC` (60) sn'de `|OBI| ≥
      STRONG_OBI_THRESHOLD` olan tick'lerin **dominant taraftaki oranı** ≥
      `REVERSAL_STAT_MIN` (0.5). "Yay gerildi" mantığı.
-  2. **Alarm sayısı** — bu **pencerede** biriken reversal alarmı sayısı ≥
-     `ALARM_ENTRY_MIN` (10). Yoğun tek-yönlü baski. **Alarm sayacı her pencere
-     sıfırlanır** (market kapanınca "alarmlar kapanır", o pencerenin işi biter).
+  2. **Alarm sayısı** *(varsayılan KAPALI, `ALARM_ENTRY_MIN=0`)* — bu pencerede
+     biriken reversal alarmı sayısı ≥ eşik. Denendi, negatif sonuç verdiği için
+     kapatıldı; istenirse env ile açılır. **Alarm sayacı ve listesi her pencere
+     sıfırlanır** (market kapanınca alarmlar kapanır).
   3. **🐋 Balina akışı + gap** — `btcusdt@aggTrade` akışından her agresif işlem
      USD'ye çevrilir (`$=fiyat×miktar`), `≥ WHALE_MIN_USD` olanlar **balina**
      sayılır, son `WHALE_FLOW_SEC` (30) sn'de **net akış** (alım−satım $) hesaplanır

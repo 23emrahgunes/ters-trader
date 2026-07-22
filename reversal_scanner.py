@@ -93,9 +93,10 @@ REVERSAL_STAT_MIN: float = _env_f("REVERSAL_STAT_MIN", 0.5)           # giris ic
 PAPER_STAKE_USDC: float = _env_f("PAPER_STAKE_USDC", 10.0)
 PRICE_POLL_SEC: float = _env_f("PRICE_POLL_SEC", 10.0)                # gamma fiyat yoklama araligi
 # Alarm-sayisi tetikleyicisi: bu pencerede >= bu kadar reversal alarmi olduysa
-# (yani yogun tek-yonlu baski) son dakikada paper giris acilabilir. Alarm sayaci
-# her pencere sifirlanir (market kapaninca "alarmlar kapanir"). 0 = kapali.
-ALARM_ENTRY_MIN: int = _env_i("ALARM_ENTRY_MIN", 10)
+# son dakikada paper giris acilabilir. VARSAYILAN 0 = KAPALI (denendi, negatif
+# sonuc verdi; istenirse env ile acilir). Alarm sayaci + listesi her pencere
+# sifirlanir (market kapaninca "alarmlar kapanir").
+ALARM_ENTRY_MIN: int = _env_i("ALARM_ENTRY_MIN", 0)
 # Balina AGRESIF ISLEM AKISI (USD) — 3. paper tetikleyici. Her aggTrade'i USD'ye
 # cevirir ($=fiyat×miktar), >= WHALE_MIN_USD olanlari "balina" sayar, son
 # WHALE_FLOW_SEC'te net akisi (alim−satim USD) hesaplar. Fiyat price-to-beat'in
@@ -223,13 +224,14 @@ class ScannerState:
         return False
 
     def roll_alarm_window(self, now: float) -> None:
-        """Pencere degistiyse alarm sayaclarini sifirla (market kapaninca kapan)."""
+        """Pencere degistiyse alarm sayac VE listesini sifirla (market kapaninca kapan)."""
         win = window_ts(now)
         if win != self.alarm_window_ts:
             self.alarm_window_ts = win
             self.window_alarm_count = 0
             self.window_alarm_yes = 0
             self.window_alarm_no = 0
+            self.alarms.clear()  # yeni market -> alarm listesi de temizlenir
 
     def record_alarm(self, direction: str, obi: float, now: float) -> None:
         self.roll_alarm_window(now)
