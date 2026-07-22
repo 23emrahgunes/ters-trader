@@ -108,6 +108,13 @@ WHALE_NET_MIN_USD: float = _env_f("WHALE_NET_MIN_USD", 50000.0)
 WHALE_GAP_MAX_USD: float = _env_f("WHALE_GAP_MAX_USD", 0.0)   # |gap| ust siniri (0=sinirsiz)
 WHALE_TIERS: tuple = (10000.0, 20000.0, 50000.0, 100000.0)    # USD kademe kenarlari
 
+# Derin defter (REST) — OBI ve balina duvari artik TOUCH degil, mid ±BAND$ icindeki
+# GERCEK likiditeden hesaplanir. depth20 (touch snapshot ~$2, toz) yerine tam defter.
+DEPTH_BAND_USD: float = _env_f("DEPTH_BAND_USD", 50.0)        # mid ±$ bandi (OBI + duvar)
+DEPTH_POLL_SEC: float = _env_f("DEPTH_POLL_SEC", 1.5)         # REST yoklama araligi
+DEPTH_LIMIT: int = _env_i("DEPTH_LIMIT", 1000)               # REST kademe sayisi (weight~50)
+DEPTH_REST_URL: str = _env("DEPTH_REST_URL", "https://api.binance.com/api/v3/depth")
+
 HOLDERS_POLL_SEC: float = _env_f("HOLDERS_POLL_SEC", 60.0)
 HOLDERS_ENABLED: bool = _env_b("HOLDERS_ENABLED", True)
 # Bos birakilirsa aktif 5dk market'in conditionId'si gamma-api'den OTOMATIK cozulur.
@@ -120,11 +127,12 @@ LOG_LEVEL: str = _env("LOG_LEVEL", "INFO").upper()
 DASH_HOST: str = _env("DASH_HOST", "127.0.0.1")
 DASH_PORT: int = _env_i("DASH_PORT", 8899)
 
-# Tek combined stream: ticker + parite + depth20 + aggTrade (balina akisi).
+# Combined stream: ticker + parite + aggTrade (balina akisi). Derinlik artik
+# REST'ten (derin defter, band-bazli) — depth20 touch-noise'u kaldirildi.
 BINANCE_WS_URL: str = _env(
     "BINANCE_WS_URL",
     "wss://stream.binance.com:9443/stream"
-    "?streams=btcusdt@ticker/usdcusdt@ticker/btcusdt@depth20@100ms/btcusdt@aggTrade",
+    "?streams=btcusdt@ticker/usdcusdt@ticker/btcusdt@aggTrade",
 )
 
 # DIKKAT: Spec'teki "https://polymarket.com{condition_id}&limit=5" hatalidir.
@@ -200,6 +208,14 @@ class ScannerState:
     obi_hist: deque = field(default_factory=lambda: deque(maxlen=2000))
     # Balina agresif islem akisi: (ts, usd, is_buy) — yalniz >= WHALE_MIN_USD
     whale_trades: deque = field(default_factory=lambda: deque(maxlen=5000))
+    # Derin defter band ozeti (mid ±DEPTH_BAND_USD)
+    depth_ok: bool = False
+    depth_ts: float = 0.0
+    band_bid_btc: float = 0.0
+    band_ask_btc: float = 0.0
+    band_bid_usd: float = 0.0
+    band_ask_usd: float = 0.0
+    wall_last: dict = field(default_factory=dict)   # duvar dedup: side -> (price, ts)
     # Paper trade (pencere-cozumu): pencere basina tek "cagri" + kapali gecmis
     paper_open: Optional[dict] = None
     paper_trades: deque = field(default_factory=lambda: deque(maxlen=25))
@@ -568,6 +584,13 @@ class ScannerState:
             "obi_ts": self.last_obi_ts,
             "obi_threshold": OBI_THRESHOLD,
             "whale_threshold": WHALE_WALL_BTC,
+            # Derin defter band ozeti (mid ±DEPTH_BAND_USD)
+            "depth_ok": self.depth_ok,
+            "depth_band_usd": DEPTH_BAND_USD,
+            "band_bid_btc": self.band_bid_btc,
+            "band_ask_btc": self.band_ask_btc,
+            "band_bid_usd": self.band_bid_usd,
+            "band_ask_usd": self.band_ask_usd,
             # Polymarket RTDS (Chainlink) + price-to-beat
             "poly_btc": round(self.poly_btc, 2) if self.poly_btc else None,
             "poly_btc_ts": self.poly_btc_ts,
@@ -617,42 +640,6 @@ def parse_combined(raw: str) -> Optional[tuple[str, dict]]:
     return None
 
 
-def _sum_levels(levels: list, depth: int) -> float:
-    """Ilk `depth` kademedeki toplam BTC miktari. Bozuk kademe atlanir."""
-    total = 0.0
-    for lvl in levels[:depth]:
-        try:
-            total += float(lvl[1])
-        except (IndexError, TypeError, ValueError):
-            continue
-    return total
-
-
-def compute_obi(bids: list, asks: list, depth: int = DEPTH_LEVELS) -> Optional[float]:
-    """OBI = (Sum_bids - Sum_asks) / (Sum_bids + Sum_asks). Bosta None."""
-    total_bids = _sum_levels(bids, depth)
-    total_asks = _sum_levels(asks, depth)
-    denom = total_bids + total_asks
-    if denom <= 0.0:
-        return None
-    return (total_bids - total_asks) / denom
-
-
-def find_whale_wall(
-    levels: list, depth: int = DEPTH_LEVELS, threshold: float = WHALE_WALL_BTC
-) -> Optional[tuple[float, float]]:
-    """Ilk `depth` kademede >= threshold ilk yigilmayi (fiyat, miktar) dondurur."""
-    for lvl in levels[:depth]:
-        try:
-            price = float(lvl[0])
-            qty = float(lvl[1])
-        except (IndexError, TypeError, ValueError):
-            continue
-        if qty >= threshold:
-            return price, qty
-    return None
-
-
 # --------------------------------------------------------------------------- #
 # Reversal sinyal matrisi
 # --------------------------------------------------------------------------- #
@@ -689,37 +676,107 @@ def evaluate_reversal(state: ScannerState, obi: float) -> None:
     state.maybe_open_paper(obi, now)
 
 
-def _handle_depth(state: ScannerState, data: dict) -> None:
-    """depth20 olayini isle: balina duvari + OBI + reversal degerlendirmesi."""
-    bids = data.get("bids") or data.get("b") or []
-    asks = data.get("asks") or data.get("a") or []
-    if not isinstance(bids, list) or not isinstance(asks, list):
-        return
+def _fetch_depth() -> Optional[tuple[list, list]]:
+    """REST'ten tam derin defter (limit kademe). (asyncio.to_thread icinde)."""
+    resp = requests.get(
+        DEPTH_REST_URL,
+        params={"symbol": "BTCUSDT", "limit": DEPTH_LIMIT},
+        headers=HTTP_HEADERS,
+        timeout=3,
+    )
+    resp.raise_for_status()
+    d = resp.json()
+    try:
+        bids = [(float(p), float(q)) for p, q in d["bids"]]
+        asks = [(float(p), float(q)) for p, q in d["asks"]]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not bids or not asks:
+        return None
+    return bids, asks
 
+
+def _maybe_record_wall(state: ScannerState, side: str, price: float,
+                       qty: float, now: float) -> None:
+    """Bant icindeki en buyuk duvari kaydet (ayni fiyatta 10sn dedup)."""
+    prev = state.wall_last.get(side)
+    if prev and abs(prev[0] - price) < 1.0 and (now - prev[1]) < 10.0:
+        return
+    state.wall_last[side] = (price, now)
+    state.record_whale(side, price, qty, now)
+    log.info("\U0001F40B [BALINA DUVARI] %s %.1f BTC @ %.2f (mid ±$%.0f bandi)",
+             side, qty, price, DEPTH_BAND_USD)
+
+
+def _process_depth_book(state: ScannerState, bids: list, asks: list) -> None:
+    """mid ±DEPTH_BAND_USD bandindaki GERCEK likiditeden OBI + balina duvari."""
+    best_bid, best_ask = bids[0][0], asks[0][0]
+    if best_bid <= 0 or best_ask <= 0:
+        return
+    mid = (best_bid + best_ask) / 2.0
+    lo, hi = mid - DEPTH_BAND_USD, mid + DEPTH_BAND_USD
     now = time.time()
-    # Pencere acilisini yakala + kapanan pencerenin paper cagrisini cozme firsati.
-    state.update_window_open(now)
-    state.settle_paper_if_due(now)
-    for side, levels in (("BID/ALIS", bids), ("ASK/SATIS", asks)):
-        wall = find_whale_wall(levels)
-        if wall is not None:
-            price, qty = wall
-            state.record_whale(side, price, qty, now)
-            log.info(
-                "\U0001F40B [BALINA DUVARI] %s tarafinda %.1f BTC @ %.2f",
-                side, qty, price,
-            )
 
-    obi = compute_obi(bids, asks)
-    if obi is None:
-        return
-    state.last_obi = obi
-    state.last_obi_ts = now
-    evaluate_reversal(state, obi)
+    bid_btc = bid_usd = 0.0
+    bid_wall = (0.0, 0.0)
+    for p, q in bids:            # bids fiyat AZALAN -> lo altina inince dur
+        if p < lo:
+            break
+        bid_btc += q
+        bid_usd += p * q
+        if q > bid_wall[1]:
+            bid_wall = (p, q)
+    ask_btc = ask_usd = 0.0
+    ask_wall = (0.0, 0.0)
+    for p, q in asks:            # asks fiyat ARTAN -> hi ustune cikinca dur
+        if p > hi:
+            break
+        ask_btc += q
+        ask_usd += p * q
+        if q > ask_wall[1]:
+            ask_wall = (p, q)
+
+    state.band_bid_btc = round(bid_btc, 3)
+    state.band_ask_btc = round(ask_btc, 3)
+    state.band_bid_usd = round(bid_usd, 0)
+    state.band_ask_usd = round(ask_usd, 0)
+    state.depth_ok = True
+    state.depth_ts = now
+
+    if bid_wall[1] >= WHALE_WALL_BTC:
+        _maybe_record_wall(state, "BID/ALIS", bid_wall[0], bid_wall[1], now)
+    if ask_wall[1] >= WHALE_WALL_BTC:
+        _maybe_record_wall(state, "ASK/SATIS", ask_wall[0], ask_wall[1], now)
+
+    denom = bid_btc + ask_btc
+    if denom > 0:
+        obi = (bid_btc - ask_btc) / denom
+        state.last_obi = obi
+        state.last_obi_ts = now
+        evaluate_reversal(state, obi)
+
+
+async def depth_poll_loop(state: ScannerState, stop: asyncio.Event) -> None:
+    """Her DEPTH_POLL_SEC'te tam derin defteri REST'ten ceker; band OBI/duvar hesaplar."""
+    while not stop.is_set():
+        try:
+            snap = await asyncio.to_thread(_fetch_depth)
+            if snap is not None:
+                _process_depth_book(state, snap[0], snap[1])
+        except requests.exceptions.RequestException as exc:
+            state.depth_ok = False
+            log.warning("Derin defter REST hatasi (graceful): %s", exc)
+        except Exception:
+            log.exception("Derin defter dongusunde beklenmeyen hata")
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=DEPTH_POLL_SEC)
+            return
+        except asyncio.TimeoutError:
+            pass
 
 
 def _handle_ticker(state: ScannerState, stream: str, data: dict) -> None:
-    """ticker olayindan son fiyati (c) al ve pariteyi guncelle."""
+    """ticker: son fiyat + parite; ayrica pencere-acilis yakalama ve paper settle."""
     try:
         last = float(data["c"])
     except (KeyError, TypeError, ValueError):
@@ -730,6 +787,9 @@ def _handle_ticker(state: ScannerState, stream: str, data: dict) -> None:
         state.btc_usdt = last
     elif stream.startswith("usdcusdt"):
         state.usdc_usdt = last
+    now = time.time()
+    state.update_window_open(now)      # pencere acilis fiyatini yakala (Binance yedegi)
+    state.settle_paper_if_due(now)     # kapanan pencerenin paper cagrisini coz
 
 
 def _handle_trade(state: ScannerState, data: dict) -> None:
@@ -778,8 +838,6 @@ async def binance_ws_loop(state: ScannerState, stop: asyncio.Event) -> None:
                     try:
                         if "aggTrade" in stream:
                             _handle_trade(state, data)
-                        elif "depth" in stream:
-                            _handle_depth(state, data)
                         elif "ticker" in stream:
                             _handle_ticker(state, stream, data)
                     except Exception:
@@ -1268,7 +1326,7 @@ DASHBOARD_HTML: str = """<!doctype html>
     <div class="sub">Gap <span id="gap" class="mono">—</span> &middot; <span id="secleft">pencere bekliyor</span></div>
   </div>
   <div class="card span12">
-    <h2>Order Book Imbalance (ilk 10 kademe)</h2>
+    <h2>Order Book Imbalance · derin defter (mid ±$<span id="obiBand">50</span> bandı) · <span id="obiDepth" class="sub"></span></h2>
     <div class="big mono" id="obiVal">—</div>
     <div class="gauge" id="gauge">
       <div class="gmid"></div>
@@ -1276,7 +1334,7 @@ DASHBOARD_HTML: str = """<!doctype html>
       <div class="gthr" id="thrR"></div>
       <div class="gfill" id="gfill"></div>
     </div>
-    <div class="sub">Esik: OBI &ge; +<span id="thrTxt">0.65</span> → YES · OBI &le; -<span id="thrTxt2">0.65</span> → NO</div>
+    <div class="sub">Bant likiditesi: alış <span id="obiBidBtc" style="color:var(--up)">—</span> · satış <span id="obiAskBtc" style="color:var(--down)">—</span> &nbsp;|&nbsp; Eşik: OBI &ge; +<span id="thrTxt">0.65</span> → YES · &le; -<span id="thrTxt2">0.65</span> → NO</div>
   </div>
   <div class="card span12">
     <div class="banner" id="banner">Sinyal bekleniyor — OBI esik dahilinde.</div>
@@ -1363,6 +1421,13 @@ async function tick(){
   document.getElementById('thrTxt2').textContent=s.obi_threshold;
   document.getElementById('whTxt').textContent=s.whale_threshold;
   document.getElementById('whTxt2')&&(document.getElementById('whTxt2').textContent=s.whale_threshold);
+  // Derin defter band
+  document.getElementById('obiBand').textContent=fmt(s.depth_band_usd||50,0);
+  const obiDepth=document.getElementById('obiDepth');
+  obiDepth.textContent=s.depth_ok?'REST derin defter · canlı':'defter bekleniyor';
+  obiDepth.style.color=s.depth_ok?'var(--up)':'var(--mut)';
+  document.getElementById('obiBidBtc').textContent=(s.band_bid_btc==null)?'—':(fmt(s.band_bid_btc,2)+' BTC ($'+fmt(s.band_bid_usd,0)+')');
+  document.getElementById('obiAskBtc').textContent=(s.band_ask_btc==null)?'—':(fmt(s.band_ask_btc,2)+' BTC ($'+fmt(s.band_ask_usd,0)+')');
 
   // OBI value + gauge
   const obi=s.obi||0, thr=s.obi_threshold;
@@ -1535,6 +1600,7 @@ async def main() -> None:
     try:
         await asyncio.gather(
             binance_ws_loop(state=STATE, stop=stop),
+            depth_poll_loop(state=STATE, stop=stop),
             rtds_ws_loop(state=STATE, stop=stop),
             poly_price_loop(state=STATE, stop=stop),
             poly_holders_loop(state=STATE, stop=stop),

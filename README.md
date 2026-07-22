@@ -9,9 +9,13 @@ gecikmesinden önce uyarır.
 1. **Kusursuz USD parite** — Binance `btcusdt@ticker` ve `usdcusdt@ticker`
    akımlarından `Clean_BTC_USD = BTC_USDT / USDC_USDT`. Parite sapmasından
    kaynaklı false-positive'leri eler.
-2. **OBI (Order Book Imbalance)** — `btcusdt@depth20@100ms` ilk 10 alış/satış
-   kademesinden `OBI = (Σbids − Σasks) / (Σbids + Σasks)`.
-3. **🐋 Balina duvarı** — tek fiyatta `≥ 50 BTC` yığılma anında loglanır.
+2. **OBI (Order Book Imbalance) — derin defter** — REST'ten tam defter
+   (`/api/v3/depth`, 1000 kademe) her `DEPTH_POLL_SEC` (1.5) sn'de çekilir; OBI
+   **mid ±`DEPTH_BAND_USD` ($50)** bandındaki **gerçek likiditeden** hesaplanır:
+   `OBI = (Σbid_BTC − Σask_BTC) / (…)`. (Eski `depth20` touch'u ~$2'lik toz kademe
+   olduğu ve ters işaret verebildiği için bırakıldı.)
+3. **🐋 Balina duvarı** — mid ±$50 bandındaki **derin defterde** tek fiyatta
+   `≥ WHALE_WALL_BTC` (50) yığılma yakalanır (touch değil, gerçek duvarların olduğu yer).
 4. **🚨 Ters dönüş alarmı** — `OBI ≥ +0.65` → `YUKARI (YES)`; `OBI ≤ −0.65` →
    `AŞAĞI (NO)` (aynı yön için 10 sn debounce).
 5. **Polymarket BTC · Chainlink (resolve fiyatı)** — RTDS akışından
@@ -84,8 +88,10 @@ kopyalayıp düzenle (systemd `EnvironmentFile` veya `run.sh` otomatik yükler).
 |-----|-----------|--------|
 | `OBI_THRESHOLD` | `0.65` | Reversal alarm eşiği (±) |
 | `STRONG_OBI_THRESHOLD` | `0.80` | Paper pozisyon açan "güçlü sinyal" eşiği |
-| `WHALE_WALL_BTC` | `50.0` | Balina duvarı BTC eşiği |
-| `DEPTH_LEVELS` | `10` | OBI'de kullanılan kademe sayısı |
+| `WHALE_WALL_BTC` | `50.0` | Balina duvarı BTC eşiği (band içinde) |
+| `DEPTH_BAND_USD` | `50` | OBI/duvar için mid ±$ bandı (derin defter) |
+| `DEPTH_POLL_SEC` | `1.5` | Derin defter REST yoklama aralığı |
+| `DEPTH_LIMIT` | `1000` | REST derinlik kademe sayısı |
 | `ALARM_DEBOUNCE_SEC` | `10.0` | Aynı yön için tekrar alarm bekleme |
 | `PAPER_ENABLED` | `true` | Paper trade katmanını aç/kapat |
 | `PAPER_DIRECTION` | `reversal` | `reversal` (+OBI→NO) veya `momentum` (+OBI→YES) |
