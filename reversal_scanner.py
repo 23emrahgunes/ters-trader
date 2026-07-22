@@ -1,0 +1,1064 @@
+"""Polymarket 5dk BTC "Fast Market" reversal tarama botu (tek-parca, asenkron).
+
+Amac: EMIR ACMAZ. Binance spot mikroyapisindan (OBI + balina duvari + kusursuz
+USD parite) Polymarket CLOB defterinin 1.5-3 sn gecikmesinden ONCE anlik terse
+donus (reversal) sinyali uretir ve canli bir web dashboard'da gosterir.
+
+Mimari:
+    * Tek Binance combined WebSocket -> btcusdt@ticker + usdcusdt@ticker +
+      btcusdt@depth20@100ms (uc akim birbirini bloklamaz).
+    * Kusursuz USD parite:  Clean_BTC_USD = BTC_USDT / USDC_USDT.
+    * OBI = (Sum_bids - Sum_asks) / (Sum_bids + Sum_asks)  (ilk 10 kademe).
+    * Balina duvari: tek fiyatta >= WHALE_WALL_BTC yigilma -> anlik uyari.
+    * Polymarket data-api holders -> arka planda top-5 cuzdan (opsiyonel/graceful).
+    * Web dashboard: stdlib asyncio HTTP sunucusu (ek bagimlilik yok), tarayici
+      /state JSON'unu ~750ms'de bir cekip canli gunceller.
+
+Calistir:  python reversal_scanner.py   ->  http://127.0.0.1:8899
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import signal
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Optional
+
+import requests
+from websockets.asyncio.client import connect
+from websockets.exceptions import WebSocketException
+
+# --------------------------------------------------------------------------- #
+# Config — tumu ortam degiskeniyle (env) gecersiz kilinabilir; VPS'te .env /
+# systemd EnvironmentFile ile ayarlanir. Deger verilmezse guvenli varsayilan.
+# --------------------------------------------------------------------------- #
+def _env(name: str, default: str) -> str:
+    return os.environ.get(name, default)
+
+
+def _env_f(name: str, default: float) -> float:
+    try:
+        return float(os.environ[name])
+    except (KeyError, ValueError):
+        return default
+
+
+def _env_i(name: str, default: int) -> int:
+    try:
+        return int(os.environ[name])
+    except (KeyError, ValueError):
+        return default
+
+
+def _env_b(name: str, default: bool) -> bool:
+    val = os.environ.get(name)
+    if val is None:
+        return default
+    return val.strip().lower() in ("1", "true", "yes", "on", "evet")
+
+
+OBI_THRESHOLD: float = _env_f("OBI_THRESHOLD", 0.65)      # +/- reversal alarm esigi
+WHALE_WALL_BTC: float = _env_f("WHALE_WALL_BTC", 50.0)    # tek fiyatta balina duvari (BTC)
+DEPTH_LEVELS: int = _env_i("DEPTH_LEVELS", 10)            # OBI icin ilk N kademe
+ALARM_DEBOUNCE_SEC: float = _env_f("ALARM_DEBOUNCE_SEC", 10.0)
+
+# --- Paper trade (guclu sinyal -> sanal pozisyon; GERCEK EMIR YOK) ---------- #
+# NOT: Bu scanner'in Polymarket CLOB fiyat feed'i yok; dolayisiyla gercek ¢ bazli
+# fill modellenemez. Bunun yerine YON-PROXY: guclu sinyalde sinyalin yonunde
+# sanal pozisyon acilir, PAPER_HORIZON_SEC sonunda Binance kusursuz fiyati o yonde
+# hareket ettiyse KAZANC sayilir. Isabet (%) + kumulatif yon ($) olcer.
+PAPER_ENABLED: bool = _env_b("PAPER_ENABLED", True)
+STRONG_OBI_THRESHOLD: float = _env_f("STRONG_OBI_THRESHOLD", 0.80)
+PAPER_HORIZON_SEC: float = _env_f("PAPER_HORIZON_SEC", 120.0)
+PAPER_REQUIRE_WHALE: bool = _env_b("PAPER_REQUIRE_WHALE", False)
+WHALE_CONFIRM_SEC: float = _env_f("WHALE_CONFIRM_SEC", 5.0)
+
+HOLDERS_POLL_SEC: float = _env_f("HOLDERS_POLL_SEC", 60.0)
+HOLDERS_ENABLED: bool = _env_b("HOLDERS_ENABLED", True)
+# Bos birakilirsa aktif 5dk market'in conditionId'si gamma-api'den OTOMATIK cozulur.
+POLY_CONDITION_ID: str = _env("POLY_CONDITION_ID", "")
+LOG_LEVEL: str = _env("LOG_LEVEL", "INFO").upper()
+
+# Dashboard. VPS'te varsayilan 127.0.0.1'de kalir (guvenli) -> tarayici icin SSH
+# tuneli onerilir: ssh -L 8899:127.0.0.1:8899 user@vps. Herkese acmak icin
+# DASH_HOST=0.0.0.0 + guvenlik duvari kurali (README).
+DASH_HOST: str = _env("DASH_HOST", "127.0.0.1")
+DASH_PORT: int = _env_i("DASH_PORT", 8899)
+
+# Tek combined stream: uc akimi bir sokette dinleriz.
+BINANCE_WS_URL: str = _env(
+    "BINANCE_WS_URL",
+    "wss://stream.binance.com:9443/stream"
+    "?streams=btcusdt@ticker/usdcusdt@ticker/btcusdt@depth20@100ms",
+)
+
+# DIKKAT: Spec'teki "https://polymarket.com{condition_id}&limit=5" hatalidir.
+# Dogru holder endpoint'i data-api'dir:
+HOLDERS_URL: str = "https://data-api.polymarket.com/holders"
+GAMMA_URL: str = "https://gamma-api.polymarket.com/markets?slug="
+HTTP_HEADERS: dict[str, str] = {"User-Agent": "Mozilla/5.0 reversal-scanner"}
+
+WS_BACKOFF_SEC: float = 2.0          # yeniden baglanma bekleme suresi
+WS_OPEN_TIMEOUT_SEC: float = 10.0
+
+# Polymarket RTDS — 5dk marketlerin RESOLVE oldugu birebir Chainlink BTC/USD fiyati.
+# DIKKAT: polymarket.com alt alani -> Turkiye'de DNS engelli; ev aginda baglanmaz
+# (graceful bekler, cokmez). VPS'te canli gelir.
+RTDS_WS_URL: str = _env("RTDS_WS_URL", "wss://ws-live-data.polymarket.com")
+RTDS_SUB: str = json.dumps(
+    {
+        "action": "subscribe",
+        "subscriptions": [
+            {"topic": "crypto_prices_chainlink", "type": "*",
+             "filters": '{"symbol":"btc/usd"}'},
+        ],
+    }
+)
+RTDS_KEEPALIVE_SEC: float = 5.0      # RTDS "PING" keepalive araligi
+P2B_MAX_BEFORE_SEC: float = 3.0      # price-to-beat sinir toleransi (first_after/last_before)
+WINDOW_SEC: int = 300               # 5dk market penceresi
+
+log = logging.getLogger("reversal")
+
+
+# --------------------------------------------------------------------------- #
+# Paylasilan durum
+# --------------------------------------------------------------------------- #
+@dataclass
+class ScannerState:
+    """Tum gorevlerin okudugu/yazdigi anlik piyasa durumu (dashboard buradan okur)."""
+
+    btc_usdt: float = 0.0
+    usdc_usdt: float = 0.0
+    last_obi: float = 0.0
+    last_obi_ts: float = 0.0
+    connected: bool = False
+    # Son gorulen balina duvari: (taraf, fiyat, miktar, epoch)
+    last_whale: Optional[tuple[str, float, float, float]] = None
+    holders: list[dict] = field(default_factory=list)
+    holders_status: str = "baslatiliyor"
+    holders_market: str = ""             # aktif takip edilen conditionId
+    # Polymarket RTDS (Chainlink) canli fiyat + price-to-beat
+    poly_btc: float = 0.0
+    poly_btc_ts: float = 0.0
+    poly_connected: bool = False
+    poly_status: str = "baslatiliyor"
+    price_to_beat: Optional[float] = None
+    p2b_source: str = ""
+    window_ts_cur: int = 0
+    # Rolling gecmis (dashboard tablolari)
+    alarms: deque = field(default_factory=lambda: deque(maxlen=25))
+    whales: deque = field(default_factory=lambda: deque(maxlen=25))
+    # Paper trade (yon-proxy): tek acik pozisyon + kapali islem gecmisi
+    paper_open: Optional[dict] = None
+    paper_trades: deque = field(default_factory=lambda: deque(maxlen=25))
+    paper_seq: int = 0
+    # Yon basina son alarm zamani (debounce): {"YES": ts, "NO": ts}
+    _last_alarm: dict[str, float] = field(default_factory=dict)
+
+    @property
+    def clean_btc_usd(self) -> Optional[float]:
+        """Parite sapmasindan aritilmis net BTC/USD. Veri yoksa None."""
+        if self.btc_usdt <= 0.0 or self.usdc_usdt <= 0.0:
+            return None
+        return self.btc_usdt / self.usdc_usdt
+
+    def alarm_allowed(self, direction: str, now: float) -> bool:
+        """Ayni yon icin debounce penceresi gectiyse True."""
+        last = self._last_alarm.get(direction, 0.0)
+        if now - last >= ALARM_DEBOUNCE_SEC:
+            self._last_alarm[direction] = now
+            return True
+        return False
+
+    def record_alarm(self, direction: str, obi: float, now: float) -> None:
+        clean = self.clean_btc_usd
+        self.alarms.appendleft(
+            {"ts": now, "dir": direction, "obi": round(obi, 3),
+             "price": round(clean, 2) if clean is not None else None}
+        )
+
+    def record_whale(self, side: str, price: float, qty: float, now: float) -> None:
+        self.last_whale = (side, price, qty, now)
+        self.whales.appendleft(
+            {"ts": now, "side": side, "price": round(price, 2), "qty": round(qty, 2)}
+        )
+
+    # --- Paper trade (yon-proxy) -------------------------------------------- #
+    def _whale_fresh(self, now: float) -> bool:
+        """Son balina duvari WHALE_CONFIRM_SEC icinde mi (taze onay)."""
+        if self.last_whale is None:
+            return False
+        return (now - self.last_whale[3]) <= WHALE_CONFIRM_SEC
+
+    def maybe_open_paper(self, obi: float, now: float) -> None:
+        """Guclu sinyalde (|OBI| >= esik) tek sanal pozisyon acar."""
+        if not PAPER_ENABLED or self.paper_open is not None:
+            return
+        if abs(obi) < STRONG_OBI_THRESHOLD:
+            return
+        if PAPER_REQUIRE_WHALE and not self._whale_fresh(now):
+            return
+        entry = self.clean_btc_usd
+        if entry is None:
+            return  # parite yok -> settle edilemez, acma
+        side = "YES" if obi > 0 else "NO"
+        self.paper_seq += 1
+        self.paper_open = {
+            "id": self.paper_seq,
+            "side": side,
+            "entry_obi": round(obi, 3),
+            "entry_ts": now,
+            "settle_ts": now + PAPER_HORIZON_SEC,
+            "entry_price": round(entry, 2),
+        }
+        log.warning(
+            "\U0001F4BC [PAPER GIRIS #%d] guclu sinyal OBI=%+.3f -> %s @ %.2f (%.0fs tut)",
+            self.paper_seq, obi, side, entry, PAPER_HORIZON_SEC,
+        )
+
+    def settle_paper_if_due(self, now: float) -> None:
+        """Sure dolduysa acik pozisyonu Binance kusursuz fiyatla settle eder."""
+        p = self.paper_open
+        if p is None or now < p["settle_ts"]:
+            return
+        exit_price = self.clean_btc_usd
+        if exit_price is None:
+            return  # fiyat yoksa bir sonraki tick'te dene
+        pnl = (exit_price - p["entry_price"]) if p["side"] == "YES" \
+            else (p["entry_price"] - exit_price)
+        win = pnl > 0
+        trade = {**p, "exit_price": round(exit_price, 2),
+                 "pnl": round(pnl, 2), "win": win, "settled_ts": now}
+        self.paper_trades.appendleft(trade)
+        self.paper_open = None
+        log.warning(
+            "\U0001F4BC [PAPER SETTLE #%d] %s giris %.2f -> cikis %.2f | PnL %+.2f $ | %s",
+            trade["id"], trade["side"], trade["entry_price"], exit_price, pnl,
+            "KAZANC" if win else "KAYIP",
+        )
+
+    def paper_summary(self) -> dict:
+        """Dashboard icin paper trade ozeti (acik pozisyon + istatistik + gecmis)."""
+        trades = list(self.paper_trades)
+        n = len(trades)
+        wins = sum(1 for t in trades if t["win"])
+        cum = sum(t["pnl"] for t in trades)
+        op: Optional[dict] = None
+        if self.paper_open is not None:
+            cur = self.clean_btc_usd
+            unreal = None
+            if cur is not None:
+                unreal = (cur - self.paper_open["entry_price"]) \
+                    if self.paper_open["side"] == "YES" \
+                    else (self.paper_open["entry_price"] - cur)
+            op = {
+                **self.paper_open,
+                "unreal": round(unreal, 2) if unreal is not None else None,
+                "sec_left": round(max(0.0, self.paper_open["settle_ts"] - time.time()), 1),
+            }
+        return {
+            "enabled": PAPER_ENABLED,
+            "strong_threshold": STRONG_OBI_THRESHOLD,
+            "horizon_sec": PAPER_HORIZON_SEC,
+            "open": op,
+            "n": n,
+            "wins": wins,
+            "hit_rate": round(100.0 * wins / n, 1) if n else None,
+            "cum_pnl": round(cum, 2),
+            "trades": trades,
+        }
+
+    def snapshot(self) -> dict:
+        """Dashboard'in /state uc noktasina donen JSON-uyumlu goruntu."""
+        clean = self.clean_btc_usd
+        gap = None
+        if self.price_to_beat and self.poly_btc:
+            gap = round(self.poly_btc - self.price_to_beat, 2)
+        basis = None
+        if clean is not None and self.poly_btc:
+            basis = round(clean - self.poly_btc, 2)
+        sec_left = None
+        if self.window_ts_cur:
+            sec_left = max(0.0, self.window_ts_cur + WINDOW_SEC - time.time())
+        return {
+            "connected": self.connected,
+            "btc_usdt": self.btc_usdt or None,
+            "usdc_usdt": self.usdc_usdt or None,
+            "clean_btc_usd": round(clean, 2) if clean is not None else None,
+            "obi": round(self.last_obi, 4),
+            "obi_ts": self.last_obi_ts,
+            "obi_threshold": OBI_THRESHOLD,
+            "whale_threshold": WHALE_WALL_BTC,
+            # Polymarket RTDS (Chainlink) + price-to-beat
+            "poly_btc": round(self.poly_btc, 2) if self.poly_btc else None,
+            "poly_btc_ts": self.poly_btc_ts,
+            "poly_connected": self.poly_connected,
+            "poly_status": self.poly_status,
+            "price_to_beat": round(self.price_to_beat, 2) if self.price_to_beat else None,
+            "p2b_source": self.p2b_source,
+            "window_ts": self.window_ts_cur,
+            "sec_left": round(sec_left, 1) if sec_left is not None else None,
+            "gap": gap,
+            "basis": basis,
+            "alarms": list(self.alarms),
+            "whales": list(self.whales),
+            "paper": self.paper_summary(),
+            "holders": self.holders,
+            "holders_status": self.holders_status,
+            "holders_market": self.holders_market,
+            "server_time": time.time(),
+        }
+
+
+# --------------------------------------------------------------------------- #
+# Binance akim ayristirma (saf fonksiyonlar)
+# --------------------------------------------------------------------------- #
+def parse_combined(raw: str) -> Optional[tuple[str, dict]]:
+    """Combined stream zarfini coz: {"stream": "...", "data": {...}}."""
+    try:
+        obj = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+    stream = obj.get("stream")
+    data = obj.get("data")
+    if isinstance(stream, str) and isinstance(data, dict):
+        return stream, data
+    return None
+
+
+def _sum_levels(levels: list, depth: int) -> float:
+    """Ilk `depth` kademedeki toplam BTC miktari. Bozuk kademe atlanir."""
+    total = 0.0
+    for lvl in levels[:depth]:
+        try:
+            total += float(lvl[1])
+        except (IndexError, TypeError, ValueError):
+            continue
+    return total
+
+
+def compute_obi(bids: list, asks: list, depth: int = DEPTH_LEVELS) -> Optional[float]:
+    """OBI = (Sum_bids - Sum_asks) / (Sum_bids + Sum_asks). Bosta None."""
+    total_bids = _sum_levels(bids, depth)
+    total_asks = _sum_levels(asks, depth)
+    denom = total_bids + total_asks
+    if denom <= 0.0:
+        return None
+    return (total_bids - total_asks) / denom
+
+
+def find_whale_wall(
+    levels: list, depth: int = DEPTH_LEVELS, threshold: float = WHALE_WALL_BTC
+) -> Optional[tuple[float, float]]:
+    """Ilk `depth` kademede >= threshold ilk yigilmayi (fiyat, miktar) dondurur."""
+    for lvl in levels[:depth]:
+        try:
+            price = float(lvl[0])
+            qty = float(lvl[1])
+        except (IndexError, TypeError, ValueError):
+            continue
+        if qty >= threshold:
+            return price, qty
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# Reversal sinyal matrisi
+# --------------------------------------------------------------------------- #
+def evaluate_reversal(state: ScannerState, obi: float) -> None:
+    """OBI esigi asilirsa terse donus alarmi uretir (debounce'lu)."""
+    now = time.time()
+    clean = state.clean_btc_usd
+    price_txt = f"{clean:,.2f} USD" if clean is not None else "parite bekliyor"
+
+    if obi >= OBI_THRESHOLD:
+        # Asiri ALICI baskisi: spot yukari kosuyor, poly balinalari henuz gormedi.
+        if state.alarm_allowed("YES", now):
+            state.record_alarm("YES", obi, now)
+            log.warning(
+                "\U0001F6A8 [TERS DONUS ALARMI] Binance'te asiri ALICI baskisi! "
+                "OBI=%+.3f | BTC=%s | Polymarket balinalari paniklemeden once "
+                "'YUKARI (YES)' kontrati topla",
+                obi, price_txt,
+            )
+    elif obi <= -OBI_THRESHOLD:
+        # Asiri SATICI baskisi: spot asagi kosuyor.
+        if state.alarm_allowed("NO", now):
+            state.record_alarm("NO", obi, now)
+            log.warning(
+                "\U0001F6A8 [TERS DONUS ALARMI] Binance'te asiri SATICI baskisi! "
+                "OBI=%+.3f | BTC=%s | Polymarket balinalari mal bosaltmadan once "
+                "'ASAGI (NO)' kontratina gec",
+                obi, price_txt,
+            )
+
+    # Guclu sinyalde sanal pozisyon ac (tek pozisyon; PAPER_ENABLED ise).
+    state.maybe_open_paper(obi, now)
+
+
+def _handle_depth(state: ScannerState, data: dict) -> None:
+    """depth20 olayini isle: balina duvari + OBI + reversal degerlendirmesi."""
+    bids = data.get("bids") or data.get("b") or []
+    asks = data.get("asks") or data.get("a") or []
+    if not isinstance(bids, list) or not isinstance(asks, list):
+        return
+
+    now = time.time()
+    # Vadesi dolan paper pozisyonu her tick'te settle etme firsati.
+    state.settle_paper_if_due(now)
+    for side, levels in (("BID/ALIS", bids), ("ASK/SATIS", asks)):
+        wall = find_whale_wall(levels)
+        if wall is not None:
+            price, qty = wall
+            state.record_whale(side, price, qty, now)
+            log.info(
+                "\U0001F40B [BALINA DUVARI] %s tarafinda %.1f BTC @ %.2f",
+                side, qty, price,
+            )
+
+    obi = compute_obi(bids, asks)
+    if obi is None:
+        return
+    state.last_obi = obi
+    state.last_obi_ts = now
+    evaluate_reversal(state, obi)
+
+
+def _handle_ticker(state: ScannerState, stream: str, data: dict) -> None:
+    """ticker olayindan son fiyati (c) al ve pariteyi guncelle."""
+    try:
+        last = float(data["c"])
+    except (KeyError, TypeError, ValueError):
+        return
+    if last <= 0.0:
+        return
+    if stream.startswith("btcusdt"):
+        state.btc_usdt = last
+    elif stream.startswith("usdcusdt"):
+        state.usdc_usdt = last
+
+
+# --------------------------------------------------------------------------- #
+# Gorev 1 — Binance WebSocket dongusu (reconnect + backoff)
+# --------------------------------------------------------------------------- #
+async def binance_ws_loop(state: ScannerState, stop: asyncio.Event) -> None:
+    """Tek combined sokette uc akimi dinler; kopunca yeniden baglanir."""
+    first = True
+    while not stop.is_set():
+        if not first:
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=WS_BACKOFF_SEC)
+                return
+            except asyncio.TimeoutError:
+                pass
+        first = False
+        try:
+            async with connect(
+                BINANCE_WS_URL, open_timeout=WS_OPEN_TIMEOUT_SEC, max_queue=512
+            ) as ws:
+                state.connected = True
+                log.info("Binance combined stream'e baglanildi.")
+                async for raw in ws:
+                    if isinstance(raw, (bytes, bytearray)):
+                        raw = raw.decode("utf-8", "ignore")
+                    parsed = parse_combined(raw)
+                    if parsed is None:
+                        continue
+                    stream, data = parsed
+                    try:
+                        if "depth" in stream:
+                            _handle_depth(state, data)
+                        elif "ticker" in stream:
+                            _handle_ticker(state, stream, data)
+                    except Exception:
+                        log.exception("Binance mesaj isleme hatasi")
+                    if stop.is_set():
+                        break
+        except asyncio.CancelledError:
+            raise
+        except (WebSocketException, OSError, asyncio.TimeoutError) as exc:
+            log.warning("Binance baglanti hatasi: %s -> %.1fs sonra yeniden",
+                        exc, WS_BACKOFF_SEC)
+        except Exception:
+            log.exception("Binance dongusunde beklenmeyen hata")
+        finally:
+            state.connected = False
+
+
+# --------------------------------------------------------------------------- #
+# Gorev 3 — Polymarket RTDS (Chainlink) canli BTC + price-to-beat
+# (reversal-trading/chainlink_feed.py portu). RESOLVE fiyati budur.
+# --------------------------------------------------------------------------- #
+def window_ts(now: float) -> int:
+    """Aktif 5dk pencere baslangici (epoch sn)."""
+    return int(now // WINDOW_SEC) * WINDOW_SEC
+
+
+def parse_rtds(raw: str) -> Optional[tuple[float, int]]:
+    """RTDS canli tick -> (price, cl_ts_ms). PONG/snapshot/farkli sembol -> None."""
+    if not raw or raw[0] not in "{[":
+        return None  # PONG vb. text frame
+    try:
+        obj = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+    payload = obj.get("payload")
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("symbol") != "btc/usd":
+        return None  # ilk snapshot {"payload":{"data":[...]}} burada elenir
+    try:
+        price = float(payload["value"])
+        cl_ts = int(payload["timestamp"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if price <= 0:
+        return None
+    return price, cl_ts
+
+
+class PriceToBeatTracker:
+    """Pencere donusunde price-to-beat'i yakalayan saf durum makinesi.
+
+    Esas yol: sinir SONRASI ilk tick (first_after) — Polymarket'in resmi
+    openPrice'iyla bit-bit ayni. Yedek: sinirdan az once gelen son tick.
+    """
+
+    def __init__(self, max_before_sec: float = P2B_MAX_BEFORE_SEC) -> None:
+        self.max_before_ms = max_before_sec * 1000.0
+        self.window_ts = 0
+        self.p2b: Optional[float] = None
+        self._prev_price: Optional[float] = None
+        self._prev_ts = 0
+
+    def on_tick(self, price: float, cl_ts_ms: int) -> Optional[dict]:
+        win = window_ts(cl_ts_ms / 1000.0)
+        event: Optional[dict] = None
+        if win != self.window_ts:
+            boundary_ms = win * 1000.0
+            first_after: Optional[float] = None
+            last_before: Optional[float] = None
+            if cl_ts_ms - boundary_ms <= self.max_before_ms:
+                first_after = price
+            if self._prev_price is not None and boundary_ms - self._prev_ts <= self.max_before_ms:
+                last_before = self._prev_price
+            if first_after is not None:
+                p2b, source = first_after, "first_after"
+            elif last_before is not None:
+                p2b, source = last_before, "last_before"
+            else:
+                p2b, source = None, ""
+            self.window_ts = win
+            self.p2b = p2b
+            if p2b is not None:
+                event = {"window_ts": win, "price_to_beat": p2b, "source": source}
+        self._prev_price = price
+        self._prev_ts = cl_ts_ms
+        return event
+
+
+async def rtds_ws_loop(state: ScannerState, stop: asyncio.Event) -> None:
+    """RTDS Chainlink akisini dinler; canli poly_btc + price-to-beat gunceller."""
+    tracker = PriceToBeatTracker(P2B_MAX_BEFORE_SEC)
+    first = True
+    while not stop.is_set():
+        if not first:
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=WS_BACKOFF_SEC)
+                return
+            except asyncio.TimeoutError:
+                pass
+        first = False
+        ka_task: Optional[asyncio.Task] = None
+        try:
+            async with connect(
+                RTDS_WS_URL, open_timeout=WS_OPEN_TIMEOUT_SEC, max_queue=256
+            ) as ws:
+                await ws.send(RTDS_SUB)
+                state.poly_connected = True
+                state.poly_status = "canli"
+                log.info("Polymarket RTDS (Chainlink) stream'e baglanildi.")
+
+                async def _keepalive() -> None:
+                    try:
+                        while True:
+                            await asyncio.sleep(RTDS_KEEPALIVE_SEC)
+                            await ws.send("PING")
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception:
+                        pass  # recv zaten kopmayi gorecek
+
+                ka_task = asyncio.ensure_future(_keepalive())
+                async for raw in ws:
+                    if isinstance(raw, (bytes, bytearray)):
+                        raw = raw.decode("utf-8", "ignore")
+                    parsed = parse_rtds(raw)
+                    if parsed is None:
+                        continue
+                    price, cl_ts = parsed
+                    state.poly_btc = price
+                    state.poly_btc_ts = time.time()
+                    event = tracker.on_tick(price, cl_ts)
+                    state.window_ts_cur = tracker.window_ts
+                    state.price_to_beat = tracker.p2b
+                    if event is not None:
+                        state.p2b_source = event["source"]
+                        log.info("price-to-beat=%.2f (pencere %d, kaynak=%s)",
+                                 event["price_to_beat"], event["window_ts"], event["source"])
+                    if stop.is_set():
+                        break
+        except asyncio.CancelledError:
+            raise
+        except (WebSocketException, OSError, asyncio.TimeoutError) as exc:
+            state.poly_status = "engelli/erisilemez (graceful)"
+            log.warning("Polymarket RTDS baglanti hatasi (graceful): %s -> %.1fs sonra yeniden",
+                        exc, WS_BACKOFF_SEC)
+        except Exception:
+            state.poly_status = "hata"
+            log.exception("RTDS dongusunde beklenmeyen hata")
+        finally:
+            if ka_task is not None:
+                ka_task.cancel()
+            state.poly_connected = False
+
+
+# --------------------------------------------------------------------------- #
+# Gorev 4 — Polymarket holder takibi (opsiyonel / graceful)
+# --------------------------------------------------------------------------- #
+def _fetch_holders(condition_id: str) -> list[dict]:
+    """Senkron HTTP cagrisi (asyncio.to_thread icinde calisir)."""
+    resp = requests.get(
+        HOLDERS_URL,
+        params={"market": condition_id, "limit": 5},
+        headers=HTTP_HEADERS,
+        timeout=3,
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+    if isinstance(payload, dict):
+        holders = payload.get("holders") or payload.get("data") or []
+    elif isinstance(payload, list):
+        holders = payload[0].get("holders", []) if payload and isinstance(payload[0], dict) else payload
+    else:
+        holders = []
+    return holders if isinstance(holders, list) else []
+
+
+def _normalize_holder(h: dict) -> dict:
+    addr = h.get("proxyWallet") or h.get("address") or h.get("wallet") or "?"
+    amount = h.get("amount") or h.get("balance") or h.get("shares") or "?"
+    return {"address": str(addr), "amount": amount}
+
+
+def _resolve_condition_id(win_ts: int) -> Optional[str]:
+    """Aktif 5dk market'in conditionId'sini gamma-api slug'indan cozer."""
+    slug = f"btc-updown-5m-{win_ts}"
+    resp = requests.get(GAMMA_URL + slug, headers=HTTP_HEADERS, timeout=3)
+    resp.raise_for_status()
+    markets = resp.json()
+    if isinstance(markets, list) and markets and isinstance(markets[0], dict):
+        cid = markets[0].get("conditionId") or markets[0].get("condition_id")
+        if cid:
+            return str(cid)
+    return None
+
+
+async def poly_holders_loop(state: ScannerState, stop: asyncio.Event) -> None:
+    """Her HOLDERS_POLL_SEC'te aktif market'in top-5 holder'ini arka planda listeler.
+
+    POLY_CONDITION_ID verilmisse onu sabit kullanir; bos ise aktif 5dk pencerenin
+    conditionId'sini gamma-api'den OTOMATIK cozer (VPS'te elle girmeye gerek yok).
+    """
+    if not HOLDERS_ENABLED:
+        state.holders_status = "kapali"
+        log.info("Polymarket holder takibi kapali (HOLDERS_ENABLED=False).")
+        return
+    while not stop.is_set():
+        try:
+            cid = POLY_CONDITION_ID
+            if not cid:
+                win = window_ts(time.time())
+                cid = await asyncio.to_thread(_resolve_condition_id, win)
+            if not cid:
+                state.holders_market = ""
+                state.holders_status = "market cozulemedi"
+                log.info("[POLY BALINALARI] aktif market conditionId cozulemedi.")
+            else:
+                state.holders_market = cid
+                holders = await asyncio.to_thread(_fetch_holders, cid)
+                if holders:
+                    state.holders = [_normalize_holder(h) for h in holders[:5]]
+                    state.holders_status = "canli"
+                    log.info("[POLY BALINALARI] top-%d cuzdan (%s):",
+                             len(state.holders), cid[:12])
+                    for i, h in enumerate(state.holders, 1):
+                        log.info("   %d. %s -> %s", i, h["address"], h["amount"])
+                else:
+                    state.holders_status = "bos"
+                    log.info("[POLY BALINALARI] holder verisi bos (%s).", cid[:12])
+        except requests.exceptions.RequestException as exc:
+            # DNS engeli / timeout / HTTP hatasi -> cokme YOK, sadece uyari.
+            state.holders_status = "engelli/erisilemez (graceful)"
+            log.warning("Polymarket holder/gamma sorgusu basarisiz (graceful): %s", exc)
+        except (ValueError, KeyError, TypeError) as exc:
+            state.holders_status = "ayristirilamadi"
+            log.warning("Polymarket holder yaniti ayristirilamadi: %s", exc)
+        except Exception:
+            state.holders_status = "hata"
+            log.exception("Polymarket holder dongusunde beklenmeyen hata")
+
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=HOLDERS_POLL_SEC)
+            return
+        except asyncio.TimeoutError:
+            pass
+
+
+# --------------------------------------------------------------------------- #
+# Gorev 2 — Web dashboard (stdlib asyncio HTTP sunucusu, ek bagimlilik yok)
+# --------------------------------------------------------------------------- #
+async def _handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    """Tek istek/tek yanit HTTP 1.1: GET / -> HTML, GET /state -> JSON."""
+    try:
+        request_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
+        if not request_line:
+            return
+        parts = request_line.decode("latin1", "ignore").split()
+        path = parts[1] if len(parts) > 1 else "/"
+        # Header'lari bosalt (govde yok, basitce satir sonuna kadar oku).
+        while True:
+            line = await asyncio.wait_for(reader.readline(), timeout=5.0)
+            if line in (b"\r\n", b"\n", b""):
+                break
+        if path.startswith("/state"):
+            body = json.dumps(STATE.snapshot()).encode("utf-8")
+            ctype = "application/json; charset=utf-8"
+        else:
+            body = DASHBOARD_HTML.encode("utf-8")
+            ctype = "text/html; charset=utf-8"
+        header = (
+            "HTTP/1.1 200 OK\r\n"
+            f"Content-Type: {ctype}\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Cache-Control: no-store\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("utf-8")
+        writer.write(header + body)
+        await writer.drain()
+    except (asyncio.TimeoutError, ConnectionError, OSError):
+        pass
+    except Exception:
+        log.exception("dashboard istek hatasi")
+    finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+
+async def dashboard_server(stop: asyncio.Event) -> None:
+    """DASH_HOST:DASH_PORT'ta dashboard'i yayinlar."""
+    try:
+        server = await asyncio.start_server(_handle_http, DASH_HOST, DASH_PORT)
+    except OSError as exc:
+        log.warning("Dashboard baslatilamadi (%s:%d): %s", DASH_HOST, DASH_PORT, exc)
+        return
+    log.info("Dashboard hazir -> http://%s:%d", DASH_HOST, DASH_PORT)
+    try:
+        async with server:
+            await stop.wait()
+    except asyncio.CancelledError:
+        pass
+    log.info("Dashboard kapandi.")
+
+
+DASHBOARD_HTML: str = """<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reversal Scanner — BTC 5dk</title>
+<style>
+  :root{--bg:#0a0e17;--panel:#131a29;--panel2:#0f1522;--line:#22304a;
+        --txt:#e6edf7;--mut:#7d8ba5;--up:#22c55e;--down:#ef4444;--acc:#38bdf8;--warn:#f59e0b}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);
+       font-family:'Segoe UI',system-ui,-apple-system,sans-serif;font-size:14px}
+  header{display:flex;align-items:center;gap:14px;padding:16px 22px;
+         border-bottom:1px solid var(--line);background:var(--panel2)}
+  header h1{font-size:17px;margin:0;letter-spacing:.3px}
+  .pill{font-size:12px;padding:4px 11px;border-radius:999px;font-weight:600}
+  .on{background:rgba(34,197,94,.15);color:var(--up);border:1px solid rgba(34,197,94,.4)}
+  .off{background:rgba(239,68,68,.15);color:var(--down);border:1px solid rgba(239,68,68,.4)}
+  main{padding:22px;max-width:1180px;margin:0 auto;
+       display:grid;grid-template-columns:repeat(12,1fr);gap:16px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px}
+  .card h2{font-size:11px;text-transform:uppercase;letter-spacing:1.2px;
+           color:var(--mut);margin:0 0 12px}
+  .span3{grid-column:span 3}.span4{grid-column:span 4}.span6{grid-column:span 6}
+  .span8{grid-column:span 8}.span12{grid-column:span 12}
+  .big{font-size:30px;font-weight:700;font-variant-numeric:tabular-nums}
+  .sub{color:var(--mut);font-size:12px;margin-top:4px}
+  .mono{font-variant-numeric:tabular-nums}
+  /* OBI gauge */
+  .gauge{position:relative;height:26px;border-radius:8px;overflow:hidden;
+         background:linear-gradient(90deg,rgba(239,68,68,.22),rgba(125,139,165,.12) 50%,rgba(34,197,94,.22));
+         border:1px solid var(--line)}
+  .gmid{position:absolute;left:50%;top:0;bottom:0;width:1px;background:var(--mut)}
+  .gthr{position:absolute;top:0;bottom:0;width:2px;background:var(--warn);opacity:.8}
+  .gfill{position:absolute;top:0;bottom:0;left:50%;width:0;transition:all .25s ease}
+  .banner{border-radius:12px;padding:16px 18px;font-weight:600;font-size:15px;
+          border:1px solid var(--line);background:var(--panel2);color:var(--mut)}
+  .banner.yes{background:rgba(34,197,94,.12);border-color:rgba(34,197,94,.5);color:var(--up)}
+  .banner.no{background:rgba(239,68,68,.12);border-color:rgba(239,68,68,.5);color:var(--down)}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th{text-align:left;color:var(--mut);font-weight:600;font-size:11px;
+     text-transform:uppercase;letter-spacing:.6px;padding:6px 8px;border-bottom:1px solid var(--line)}
+  td{padding:7px 8px;border-bottom:1px solid rgba(34,48,74,.5);font-variant-numeric:tabular-nums}
+  tr:last-child td{border-bottom:none}
+  .tag{font-size:11px;font-weight:700;padding:2px 8px;border-radius:6px}
+  .tup{background:rgba(34,197,94,.18);color:var(--up)}
+  .tdn{background:rgba(239,68,68,.18);color:var(--down)}
+  .addr{font-family:ui-monospace,Consolas,monospace;font-size:12px}
+  .empty{color:var(--mut);padding:14px 8px;text-align:center}
+  footer{color:var(--mut);font-size:12px;text-align:center;padding:8px 0 24px}
+</style>
+</head>
+<body>
+<header>
+  <h1>\U0001F52D REVERSAL SCANNER · BTC Polymarket 5dk</h1>
+  <span id="conn" class="pill off">baglanti bekleniyor</span>
+  <span style="flex:1"></span>
+  <span class="sub" id="clock"></span>
+</header>
+<main>
+  <div class="card span4">
+    <h2>Binance Kusursuz BTC/USD (parite)</h2>
+    <div class="big" id="clean">—</div>
+    <div class="sub" id="pair">BTC/USDT · USDC/USDT</div>
+  </div>
+  <div class="card span4">
+    <h2>Polymarket BTC · Chainlink (resolve)</h2>
+    <div class="big" id="polybtc">—</div>
+    <div class="sub"><span id="polystat" class="pill off">bekliyor</span> &middot; basis <span id="basis" class="mono">—</span></div>
+  </div>
+  <div class="card span4">
+    <h2>Price-to-Beat (pencere acilisi)</h2>
+    <div class="big mono" id="p2b">—</div>
+    <div class="sub">Gap <span id="gap" class="mono">—</span> &middot; <span id="secleft">pencere bekliyor</span></div>
+  </div>
+  <div class="card span12">
+    <h2>Order Book Imbalance (ilk 10 kademe)</h2>
+    <div class="big mono" id="obiVal">—</div>
+    <div class="gauge" id="gauge">
+      <div class="gmid"></div>
+      <div class="gthr" id="thrL"></div>
+      <div class="gthr" id="thrR"></div>
+      <div class="gfill" id="gfill"></div>
+    </div>
+    <div class="sub">Esik: OBI &ge; +<span id="thrTxt">0.65</span> → YES · OBI &le; -<span id="thrTxt2">0.65</span> → NO</div>
+  </div>
+  <div class="card span12">
+    <div class="banner" id="banner">Sinyal bekleniyor — OBI esik dahilinde.</div>
+  </div>
+  <div class="card span12">
+    <h2>\U0001F4BC Paper Trade — guclu sinyal (|OBI| &ge; <span id="strTxt">0.80</span>, yon proxy · sanal)</h2>
+    <div class="banner" id="paperOpen">acik pozisyon yok — guclu sinyal bekleniyor</div>
+    <div style="display:flex;gap:34px;margin:14px 2px 6px;flex-wrap:wrap">
+      <div><div class="sub">Islem</div><div class="big mono" id="pN">0</div></div>
+      <div><div class="sub">Isabet</div><div class="big mono" id="pHit">—</div></div>
+      <div><div class="sub">Kumulatif yon ($)</div><div class="big mono" id="pCum">—</div></div>
+    </div>
+    <table><thead><tr><th>Saat</th><th>Yon</th><th>Giris</th><th>Cikis</th><th>PnL ($)</th><th>Sonuc</th></tr></thead>
+    <tbody id="paperTrades"><tr><td colspan="6" class="empty">henüz paper işlem yok</td></tr></tbody></table>
+  </div>
+  <div class="card span6">
+    <h2>\U0001F6A8 Son Ters Donus Alarmlari</h2>
+    <table><thead><tr><th>Saat</th><th>Yon</th><th>OBI</th><th>BTC/USD</th></tr></thead>
+    <tbody id="alarms"><tr><td colspan="4" class="empty">henüz alarm yok</td></tr></tbody></table>
+  </div>
+  <div class="card span6">
+    <h2>\U0001F40B Son Balina Duvarlari (&ge; <span id="whTxt">50</span> BTC)</h2>
+    <table><thead><tr><th>Saat</th><th>Taraf</th><th>Fiyat</th><th>Miktar (BTC)</th></tr></thead>
+    <tbody id="whales"><tr><td colspan="4" class="empty">henüz duvar yok</td></tr></tbody></table>
+  </div>
+  <div class="card span12">
+    <h2>Polymarket Balinalari (top-5 holder) · <span id="hstat" class="sub"></span></h2>
+    <table><thead><tr><th>#</th><th>Cüzdan</th><th>Bakiye / Pay</th></tr></thead>
+    <tbody id="holders"><tr><td colspan="3" class="empty">veri bekleniyor</td></tr></tbody></table>
+  </div>
+</main>
+<footer>Yalniz izleme / arastirma araci — emir acmaz. Veri: Binance spot + Polymarket data-api.</footer>
+<script>
+const fmt=(n,d=2)=>n==null?'—':Number(n).toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d});
+const hhmmss=t=>new Date(t*1000).toLocaleTimeString('tr-TR');
+async function tick(){
+  let s;
+  try{ s=await (await fetch('/state',{cache:'no-store'})).json(); }
+  catch(e){ document.getElementById('conn').className='pill off';
+            document.getElementById('conn').textContent='sunucu yok'; return; }
+  const conn=document.getElementById('conn');
+  conn.className='pill '+(s.connected?'on':'off');
+  conn.textContent=s.connected?'Binance CANLI':'baglanti kopuk';
+  document.getElementById('clock').textContent=hhmmss(s.server_time);
+  document.getElementById('clean').textContent=s.clean_btc_usd==null?'—':('$'+fmt(s.clean_btc_usd));
+  document.getElementById('pair').textContent='BTC/USDT '+fmt(s.btc_usdt)+'  ·  USDC/USDT '+fmt(s.usdc_usdt,4);
+
+  // Polymarket Chainlink (RTDS) canli + basis
+  const ps=document.getElementById('polystat');
+  ps.className='pill '+(s.poly_connected?'on':'off');
+  ps.textContent=s.poly_connected?'RTDS CANLI':(s.poly_status||'bekliyor');
+  document.getElementById('polybtc').textContent=s.poly_btc==null?'—':('$'+fmt(s.poly_btc));
+  const bEl=document.getElementById('basis');
+  bEl.textContent=s.basis==null?'—':((s.basis>=0?'+':'')+fmt(s.basis)+' $');
+  bEl.title='Binance kusursuz − Chainlink';
+
+  // Price-to-Beat + gap (canli − acilis)
+  document.getElementById('p2b').textContent=s.price_to_beat==null?'—':('$'+fmt(s.price_to_beat));
+  const gEl=document.getElementById('gap');
+  if(s.gap==null){gEl.textContent='—';gEl.style.color='var(--mut)';}
+  else{gEl.textContent=(s.gap>=0?'▲ +':'▼ ')+fmt(s.gap)+' $';
+       gEl.style.color=s.gap>=0?'var(--up)':'var(--down)';}
+  document.getElementById('secleft').textContent=s.sec_left==null?'pencere bekliyor':('pencere '+Math.round(s.sec_left)+' sn kaldi');
+  document.getElementById('thrTxt').textContent=s.obi_threshold;
+  document.getElementById('thrTxt2').textContent=s.obi_threshold;
+  document.getElementById('whTxt').textContent=s.whale_threshold;
+  document.getElementById('whTxt2')&&(document.getElementById('whTxt2').textContent=s.whale_threshold);
+
+  // OBI value + gauge
+  const obi=s.obi||0, thr=s.obi_threshold;
+  const ov=document.getElementById('obiVal');
+  ov.textContent=(obi>=0?'+':'')+fmt(obi,3);
+  ov.style.color=obi>=thr?'var(--up)':obi<=-thr?'var(--down)':'var(--txt)';
+  const f=document.getElementById('gfill');
+  const pct=Math.max(-1,Math.min(1,obi))*50; // yariyi merkez al
+  if(pct>=0){f.style.left='50%';f.style.width=pct+'%';f.style.background='rgba(34,197,94,.55)';}
+  else{f.style.left=(50+pct)+'%';f.style.width=(-pct)+'%';f.style.background='rgba(239,68,68,.55)';}
+  document.getElementById('thrL').style.left=(50-thr*50)+'%';
+  document.getElementById('thrR').style.left=(50+thr*50)+'%';
+
+  // Banner (en son alarm)
+  const b=document.getElementById('banner');
+  const a0=(s.alarms&&s.alarms[0])||null;
+  if(obi>=thr){b.className='banner yes';
+    b.textContent="\U0001F6A8 [TERS DONUS] Asiri ALICI baskisi (OBI "+fmt(obi,3)+") → 'YUKARI (YES)' kontrati topla";}
+  else if(obi<=-thr){b.className='banner no';
+    b.textContent="\U0001F6A8 [TERS DONUS] Asiri SATICI baskisi (OBI "+fmt(obi,3)+") → 'ASAGI (NO)' kontratina gec";}
+  else{b.className='banner';
+    b.textContent='Sinyal bekleniyor — OBI esik dahilinde ('+fmt(obi,3)+').';}
+
+  // Paper trade
+  const P=s.paper||{};
+  document.getElementById('strTxt').textContent=P.strong_threshold;
+  const po=document.getElementById('paperOpen');
+  if(P.open){
+    const u=P.open.unreal;
+    po.className='banner '+(P.open.side==='YES'?'yes':'no');
+    po.innerHTML=`AÇIK POZİSYON: <b>${P.open.side}</b> · giriş $${fmt(P.open.entry_price)} · `+
+      `giriş OBI ${(P.open.entry_obi>=0?'+':'')+fmt(P.open.entry_obi,3)} · `+
+      `anlık ${u==null?'—':((u>=0?'▲ +':'▼ ')+fmt(u)+' $')} · settle ${Math.round(P.open.sec_left)} sn`;
+  } else { po.className='banner'; po.textContent='açık pozisyon yok — güçlü sinyal bekleniyor'; }
+  document.getElementById('pN').textContent=P.n||0;
+  document.getElementById('pHit').textContent=P.hit_rate==null?'—':(P.hit_rate+'%');
+  const pc=document.getElementById('pCum');
+  pc.textContent=P.cum_pnl==null?'—':((P.cum_pnl>=0?'+':'')+fmt(P.cum_pnl)+' $');
+  pc.style.color=(P.cum_pnl||0)>=0?'var(--up)':'var(--down)';
+  const pt=document.getElementById('paperTrades');
+  pt.innerHTML=(P.trades&&P.trades.length)?P.trades.map(t=>
+    `<tr><td>${hhmmss(t.settled_ts)}</td><td><span class="tag ${t.side==='YES'?'tup':'tdn'}">${t.side}</span></td>`+
+    `<td>$${fmt(t.entry_price)}</td><td>$${fmt(t.exit_price)}</td>`+
+    `<td style="color:${t.pnl>=0?'var(--up)':'var(--down)'}">${(t.pnl>=0?'+':'')+fmt(t.pnl)}</td>`+
+    `<td>${t.win?'✅':'❌'} ${t.win?'KAZANC':'KAYIP'}</td></tr>`).join('')
+    :'<tr><td colspan="6" class="empty">henüz paper işlem yok</td></tr>';
+
+  // Alarmlar
+  const at=document.getElementById('alarms');
+  at.innerHTML=(s.alarms&&s.alarms.length)?s.alarms.map(x=>
+    `<tr><td>${hhmmss(x.ts)}</td><td><span class="tag ${x.dir==='YES'?'tup':'tdn'}">${x.dir}</span></td>`+
+    `<td>${(x.obi>=0?'+':'')+fmt(x.obi,3)}</td><td>${x.price==null?'—':'$'+fmt(x.price)}</td></tr>`).join('')
+    :'<tr><td colspan="4" class="empty">henüz alarm yok</td></tr>';
+
+  // Balinalar
+  const wt=document.getElementById('whales');
+  wt.innerHTML=(s.whales&&s.whales.length)?s.whales.map(x=>
+    `<tr><td>${hhmmss(x.ts)}</td><td>${x.side}</td><td>$${fmt(x.price)}</td><td>${fmt(x.qty,1)}</td></tr>`).join('')
+    :'<tr><td colspan="4" class="empty">henüz duvar yok</td></tr>';
+
+  // Holders
+  document.getElementById('hstat').textContent=(s.holders_status||'')+
+    (s.holders_market?(' · '+s.holders_market.slice(0,10)+'…'):'');
+  const ht=document.getElementById('holders');
+  ht.innerHTML=(s.holders&&s.holders.length)?s.holders.map((h,i)=>
+    `<tr><td>${i+1}</td><td class="addr">${h.address}</td><td>${h.amount}</td></tr>`).join('')
+    :'<tr><td colspan="3" class="empty">veri yok (DNS engeli olabilir — bkz. README)</td></tr>';
+}
+tick();setInterval(tick,750);
+</script>
+</body>
+</html>
+"""
+
+
+# --------------------------------------------------------------------------- #
+# Gorev orkestrasyonu
+# --------------------------------------------------------------------------- #
+async def main() -> None:
+    """Tum gorevleri paralel yurutur; SIGINT/SIGTERM'de temiz kapanir."""
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def _request_stop() -> None:
+        log.info("Kapanis sinyali alindi, gorevler durduruluyor...")
+        stop.set()
+
+    for sig in (signal.SIGINT, getattr(signal, "SIGTERM", signal.SIGINT)):
+        try:
+            loop.add_signal_handler(sig, _request_stop)
+        except (NotImplementedError, ValueError, RuntimeError):
+            pass  # Windows: KeyboardInterrupt'a birak
+
+    log.info(
+        "Reversal scanner basliyor | OBI +/-%.2f | guclu %.2f | balina %.0f BTC | "
+        "paper=%s | dashboard http://%s:%d",
+        OBI_THRESHOLD, STRONG_OBI_THRESHOLD, WHALE_WALL_BTC,
+        "acik" if PAPER_ENABLED else "kapali", DASH_HOST, DASH_PORT,
+    )
+    try:
+        await asyncio.gather(
+            binance_ws_loop(state=STATE, stop=stop),
+            rtds_ws_loop(state=STATE, stop=stop),
+            poly_holders_loop(state=STATE, stop=stop),
+            dashboard_server(stop=stop),
+        )
+    except asyncio.CancelledError:
+        pass
+    finally:
+        log.info("Bot durdu.")
+
+
+# Global durum (gorevler + dashboard paylasir).
+STATE = ScannerState()
+
+
+if __name__ == "__main__":
+    logging.basicConfig(
+        level=getattr(logging, LOG_LEVEL, logging.INFO),
+        format="%(asctime)s.%(msecs)03d %(levelname)-7s %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    # Aktif market'in conditionId'si POLY_CONDITION_ID bos ise otomatik cozulur;
+    # tum ayarlar ortam degiskeniyle verilir (bkz. .env.example / README).
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        log.info("Klavyeden durduruldu (Ctrl+C).")

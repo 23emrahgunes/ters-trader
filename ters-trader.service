@@ -1,0 +1,35 @@
+# systemd servis birimi — ters-trader reversal scanner.
+# Kurulum (VPS'te, root):
+#   1) Depoyu /opt/ters-trader'a koy (veya WorkingDirectory'yi kendi yoluna cek)
+#   2) python3 -m venv /opt/ters-trader/.venv
+#      /opt/ters-trader/.venv/bin/pip install -r /opt/ters-trader/requirements.txt
+#   3) (opsiyonel) cp .env.example .env  &&  degerleri duzenle
+#   4) cp ters-trader.service /etc/systemd/system/
+#      systemctl daemon-reload
+#      systemctl enable --now ters-trader
+#   5) Loglar:   journalctl -u ters-trader -f
+#   6) Dashboard:  ssh -L 8899:127.0.0.1:8899 kullanici@vps   ->  http://127.0.0.1:8899
+
+[Unit]
+Description=ters-trader Polymarket 5dk BTC reversal scanner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/ters-trader
+# "-" prefiksi: .env yoksa hata verme (tum ayarlarin varsayilani var).
+EnvironmentFile=-/opt/ters-trader/.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONIOENCODING=utf-8
+ExecStart=/opt/ters-trader/.venv/bin/python /opt/ters-trader/reversal_scanner.py
+Restart=on-failure
+RestartSec=5
+# Guvenlik sertlestirmesi (dosya sistemi sadece-okur, ayricalik yok).
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

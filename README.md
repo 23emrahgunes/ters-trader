@@ -1,0 +1,130 @@
+# Reversal Scanner — Polymarket 5dk BTC Fast Market
+
+Tek-parça, asenkron **araştırma/tarama** botu. **Emir açmaz.** Binance spot
+mikroyapısından reversal sinyali üretir; Polymarket CLOB defterinin 1.5–3 sn
+gecikmesinden önce uyarır.
+
+## Ne yapar
+
+1. **Kusursuz USD parite** — Binance `btcusdt@ticker` ve `usdcusdt@ticker`
+   akımlarından `Clean_BTC_USD = BTC_USDT / USDC_USDT`. Parite sapmasından
+   kaynaklı false-positive'leri eler.
+2. **OBI (Order Book Imbalance)** — `btcusdt@depth20@100ms` ilk 10 alış/satış
+   kademesinden `OBI = (Σbids − Σasks) / (Σbids + Σasks)`.
+3. **🐋 Balina duvarı** — tek fiyatta `≥ 50 BTC` yığılma anında loglanır.
+4. **🚨 Ters dönüş alarmı** — `OBI ≥ +0.65` → `YUKARI (YES)`; `OBI ≤ −0.65` →
+   `AŞAĞI (NO)` (aynı yön için 10 sn debounce).
+5. **Polymarket BTC · Chainlink (resolve fiyatı)** — RTDS akışından
+   (`wss://ws-live-data.polymarket.com`, `crypto_prices_chainlink`) 5dk
+   marketlerin **resolve olduğu birebir** Chainlink BTC/USD fiyatı. Binance
+   kusursuz fiyatla farkı **basis** olarak gösterilir.
+6. **Price-to-Beat (pencere açılışı)** — her 5dk pencerenin açılış fiyatı,
+   RTDS akışından pencere sınırından sonraki ilk tick (`first_after`) ile
+   yakalanır — Polymarket'in resmi `openPrice`'ıyla bit-bit aynı. Canlı fiyat −
+   açılış = **gap** (▲ yukarı / ▼ aşağı), pencerede kalan süreyle birlikte.
+7. **💼 Paper trade (güçlü sinyal, yön-proxy · SANAL)** — `|OBI| ≥ 0.80` güçlü
+   sinyalde sinyalin yönünde tek sanal pozisyon açar; `PAPER_HORIZON_SEC` sonunda
+   Binance kusursuz fiyatı o yönde hareket ettiyse KAZANÇ sayar. İsabet (%) +
+   kümülatif yön ($) izlenir. **Gerçek emir yok.**
+8. **Polymarket balinaları** — data-api'den top-5 holder her 60 sn arka planda
+   (opsiyonel; hata/engel botu çökertmez).
+
+Tüm akımlar (Binance combined + RTDS) ayrı WebSocket'lerde asenkron dinlenir ve
+birbirini bloklamaz.
+
+## Hızlı çalıştırma (lokal)
+
+```bash
+pip install -r requirements.txt
+python reversal_scanner.py
+```
+
+Ardından tarayıcıda **canlı web dashboard**: <http://127.0.0.1:8899>
+(`DASH_PORT` ile değiştirilebilir). `Ctrl+C` ile temiz kapanır.
+
+## 🚀 VPS'te çalıştırma (canlı Polymarket verisiyle)
+
+VPS'te Polymarket engelli değildir → RTDS Chainlink fiyatı, price-to-beat ve
+holder panelleri **canlı** dolar. Aktif market'in `conditionId`'si her pencere
+için gamma-api'den **otomatik çözülür** — elle girmeye gerek yok.
+
+**systemd (önerilen):**
+```bash
+# Depoyu /opt/ters-trader'a koy
+python3 -m venv /opt/ters-trader/.venv
+/opt/ters-trader/.venv/bin/pip install -r /opt/ters-trader/requirements.txt
+cp /opt/ters-trader/.env.example /opt/ters-trader/.env   # (opsiyonel) düzenle
+cp /opt/ters-trader/ters-trader.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now ters-trader
+journalctl -u ters-trader -f                              # loglar
+```
+
+**tmux/nohup (hızlı):** `tmux new -s rev './run.sh'`
+
+**Dashboard'a erişim (güvenli):** dashboard varsayılan `127.0.0.1`'de dinler.
+Kendi tarayıcından görmek için SSH tüneli:
+```bash
+ssh -L 8899:127.0.0.1:8899 kullanici@vps    # sonra http://127.0.0.1:8899
+```
+Dashboard'ı herkese açmak **önerilmez**; gerekiyorsa `DASH_HOST=0.0.0.0` + güvenlik
+duvarında yalnız kendi IP'ne izin ver.
+
+## Ayarlar — hepsi ortam değişkeni (env) ile
+
+Tümü opsiyoneldir; verilmezse güvenli varsayılan kullanılır. `.env.example`'ı
+kopyalayıp düzenle (systemd `EnvironmentFile` veya `run.sh` otomatik yükler).
+
+| Env | Varsayılan | Anlamı |
+|-----|-----------|--------|
+| `OBI_THRESHOLD` | `0.65` | Reversal alarm eşiği (±) |
+| `STRONG_OBI_THRESHOLD` | `0.80` | Paper pozisyon açan "güçlü sinyal" eşiği |
+| `WHALE_WALL_BTC` | `50.0` | Balina duvarı BTC eşiği |
+| `DEPTH_LEVELS` | `10` | OBI'de kullanılan kademe sayısı |
+| `ALARM_DEBOUNCE_SEC` | `10.0` | Aynı yön için tekrar alarm bekleme |
+| `PAPER_ENABLED` | `true` | Paper trade katmanını aç/kapat |
+| `PAPER_HORIZON_SEC` | `120.0` | Sanal pozisyon tutma (settle) süresi |
+| `PAPER_REQUIRE_WHALE` | `false` | `true`: güçlü sinyal için taze balina duvarı şartı |
+| `HOLDERS_ENABLED` | `true` | Holder takibini aç/kapat |
+| `HOLDERS_POLL_SEC` | `60.0` | Holder + market çözüm aralığı |
+| `POLY_CONDITION_ID` | *(boş)* | Boş → aktif market otomatik çözülür; sabit izlemek için conditionId yaz |
+| `DASH_HOST` | `127.0.0.1` | Dashboard bind adresi (SSH tüneli için 127.0.0.1 bırak) |
+| `DASH_PORT` | `8899` | Web dashboard portu |
+| `LOG_LEVEL` | `INFO` | Log seviyesi |
+
+## ⚠️ Türkiye DNS engeli
+
+`polymarket.com` alt alanları BTK tarafından **DNS katmanında** engelli
+(doğrulandı: SNI/DPI filtresi yok, yalnız DNS). Ev bağlantısında hem **holder
+sorgusu** (`data-api.polymarket.com`) hem **RTDS Chainlink akışı**
+(`ws-live-data.polymarket.com`) başarısız olur — bot çökmez, ilgili paneller
+`engelli/erisilemez (graceful)` durumunda "bekliyor" kalır, Binance sinyalleri
+kesintisiz sürer.
+
+Polymarket panellerini (Chainlink canlı BTC + price-to-beat + holder) doldurmak için:
+- **Ev:** sistem DNS'ini `1.1.1.1` / `8.8.8.8` + DoH yap, veya
+- **Canlı:** botu VPS'te çalıştır (kardeş projelerde VPS→Polymarket erişimi kanıtlı).
+
+Binance akımları (spot) engelli değildir; bot ana işlevini (OBI + balina duvarı
++ reversal alarmı + kusursuz parite) engelsiz görür.
+
+## 💼 Paper trade neden "yön-proxy"?
+
+Bu scanner'ın **Polymarket CLOB (emir defteri) fiyat feed'i yoktur** — yalnız
+Binance mikroyapısı ve (engelsizse) Chainlink fiyatı vardır. Bu yüzden gerçek
+bir Polymarket ¢ kontratı fill'i (YES/NO'yu şu fiyata al) **modellenemez**.
+
+Onun yerine paper katmanı **yön isabetini** ölçer: güçlü sinyalde sinyalin
+öngördüğü yönde (+OBI→YES/yukarı, −OBI→NO/aşağı) sanal pozisyon açılır ve
+`PAPER_HORIZON_SEC` sonunda Binance kusursuz fiyatı o yönde hareket ettiyse
+kazanç sayılır. Metrikler: **isabet %** ve **kümülatif yön ($)**. Aynı anda tek
+pozisyon tutulur (piramitleme yok). Bu, sinyal kalitesini ölçen bir araştırma
+proxy'sidir — gerçek Polymarket PnL'i değildir.
+
+Gerçekçi ¢ bazlı paper trade istenirse Polymarket CLOB feed'inin de eklenmesi
+gerekir (kardeş `reversal-trading/paper_executor.py` bunu `depth_walk_v1` fill
+modeliyle zaten yapıyor).
+
+## Kapsam dışı
+
+- **Gerçek emir / on-chain execution yok** — paper trade tamamen sanaldır.
+- `reversal-trading` modüler sistemine (gerçek CLOB paper/live execution) entegre değildir.
