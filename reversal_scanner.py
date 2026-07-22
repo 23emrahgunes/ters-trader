@@ -391,15 +391,19 @@ class ScannerState:
         return {"side": side, "net": net, "gap": round(gap, 2), "flow": flow}
 
     def whale_summary(self, now: float) -> dict:
-        """Dashboard icin balina akisi + gap + tetik."""
+        """Dashboard icin balina akisi + gap + tetik + canli tape (son islemler)."""
         sig = self.whale_gap_signal(now)
         f = sig["flow"]
+        # Canli tape: son 12 balina islemi (en yeni ustte), ms damgali.
+        recent = [{"ts": ts, "usd": round(usd, 0), "buy": is_buy}
+                  for ts, usd, is_buy in list(self.whale_trades)[-12:][::-1]]
         return {
             "net": f["net"], "buy": f["buy"], "sell": f["sell"],
             "bands": f["bands"], "n": f["n"],
             "gap": sig["gap"], "side": sig["side"],
             "min_usd": WHALE_MIN_USD, "net_min": WHALE_NET_MIN_USD,
             "window_sec": WHALE_FLOW_SEC,
+            "recent": recent,
         }
 
     def maybe_open_paper(self, obi: float, now: float) -> None:
@@ -1297,8 +1301,13 @@ DASHBOARD_HTML: str = """<!doctype html>
       <div><div class="sub">Satım $</div><div class="big mono" id="wfSell">—</div></div>
       <div><div class="sub">Tetik (yön)</div><div class="big mono" id="wfSig">—</div></div>
     </div>
-    <table><thead><tr><th>Kademe (USD)</th><th>Alım $</th><th>Satım $</th><th>Net $</th></tr></thead>
-    <tbody id="wfBands"><tr><td colspan="4" class="empty">akış bekleniyor</td></tr></tbody></table>
+    <div style="display:flex;gap:16px;flex-wrap:wrap">
+      <table style="flex:1;min-width:280px"><thead><tr><th>Kademe (USD)</th><th>Alım $</th><th>Satım $</th><th>Net $</th></tr></thead>
+      <tbody id="wfBands"><tr><td colspan="4" class="empty">akış bekleniyor</td></tr></tbody></table>
+      <table style="flex:1;min-width:280px"><thead><tr><th colspan="3">Canlı tape (her balina işlemi · ms)</th></tr>
+        <tr><th>Zaman</th><th>Yön</th><th>USD</th></tr></thead>
+      <tbody id="wfTape"><tr><td colspan="3" class="empty">balina bekleniyor</td></tr></tbody></table>
+    </div>
   </div>
   <div class="card span6">
     <h2>\U0001F6A8 Son Ters Donus Alarmlari · <span id="almCt" class="sub"></span></h2>
@@ -1320,6 +1329,8 @@ DASHBOARD_HTML: str = """<!doctype html>
 <script>
 const fmt=(n,d=2)=>n==null?'—':Number(n).toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d});
 const hhmmss=t=>new Date(t*1000).toLocaleTimeString('tr-TR');
+const hhmmssms=t=>{const d=new Date(t*1000);return d.toLocaleTimeString('tr-TR')+'.'+String(d.getMilliseconds()).padStart(3,'0');};
+const tierOf=u=>u>=100000?'100k+':u>=50000?'50-100k':u>=20000?'20-50k':'10-20k';
 async function tick(){
   let s;
   try{ s=await (await fetch('/state',{cache:'no-store'})).json(); }
@@ -1436,6 +1447,12 @@ async function tick(){
       `<td style="color:var(--down)">${b.sell>0?'$'+fmt(b.sell,0):'—'}</td>`+
       `<td style="color:${net>=0?'var(--up)':'var(--down)'}">${(net>=0?'+':'')+'$'+fmt(net,0)}</td></tr>`;
   }).join(''):'<tr><td colspan="4" class="empty">akış bekleniyor</td></tr>';
+  const tape=W.recent||[];
+  document.getElementById('wfTape').innerHTML=tape.length?tape.map(t=>
+    `<tr><td class="mono">${hhmmssms(t.ts)}</td>`+
+    `<td style="color:${t.buy?'var(--up)':'var(--down)'}">${t.buy?'▲ ALIM':'▼ SATIM'}</td>`+
+    `<td>$${fmt(t.usd,0)} <span style="color:var(--mut)">${tierOf(t.usd)}</span></td></tr>`).join('')
+    :'<tr><td colspan="3" class="empty">balina bekleniyor</td></tr>';
 
   // Alarmlar
   const wa=s.window_alarms||{};
