@@ -728,42 +728,73 @@ async def rtds_ws_loop(state: ScannerState, stop: asyncio.Event) -> None:
 # --------------------------------------------------------------------------- #
 # Gorev 4 — Polymarket holder takibi (opsiyonel / graceful)
 # --------------------------------------------------------------------------- #
-def _fetch_holders(condition_id: str) -> list[dict]:
-    """Senkron HTTP cagrisi (asyncio.to_thread icinde calisir)."""
+def _side_label(outcome_index: int, outcomes: Optional[list]) -> tuple[str, str]:
+    """outcomeIndex -> (etiket, YES/NO). outcomes ["Up","Down"] tarzi; yoksa index'e gore."""
+    if outcomes and 0 <= outcome_index < len(outcomes):
+        label = str(outcomes[outcome_index])
+    else:
+        label = "Up" if outcome_index == 0 else "Down"
+    up = label.strip().lower() in ("up", "yes", "yukari", "yukarı", "evet")
+    return label, ("YES" if up else "NO")
+
+
+def _fetch_holders(condition_id: str, outcomes: Optional[list]) -> list[dict]:
+    """Iki outcome token grubunun holder'larini birlestirir, YES/NO etiketler,
+    bakiyeye gore siralar, top-5 doner. (asyncio.to_thread icinde calisir.)"""
     resp = requests.get(
         HOLDERS_URL,
-        params={"market": condition_id, "limit": 5},
+        params={"market": condition_id, "limit": 20},
         headers=HTTP_HEADERS,
         timeout=3,
     )
     resp.raise_for_status()
     payload = resp.json()
-    if isinstance(payload, dict):
-        holders = payload.get("holders") or payload.get("data") or []
-    elif isinstance(payload, list):
-        holders = payload[0].get("holders", []) if payload and isinstance(payload[0], dict) else payload
-    else:
-        holders = []
-    return holders if isinstance(holders, list) else []
+    groups = payload if isinstance(payload, list) else [payload]
+    merged: list[dict] = []
+    for grp in groups:
+        if not isinstance(grp, dict):
+            continue
+        for h in grp.get("holders") or grp.get("data") or []:
+            if not isinstance(h, dict):
+                continue
+            try:
+                amount = float(h.get("amount") or h.get("balance") or h.get("shares"))
+            except (TypeError, ValueError):
+                continue
+            try:
+                idx = int(h.get("outcomeIndex", 0))
+            except (TypeError, ValueError):
+                idx = 0
+            label, side = _side_label(idx, outcomes)
+            merged.append({
+                "address": str(h.get("proxyWallet") or h.get("address") or "?"),
+                "name": str(h.get("pseudonym") or h.get("name") or ""),
+                "amount": round(amount, 2),
+                "outcome": label,
+                "side": side,
+            })
+    merged.sort(key=lambda x: x["amount"], reverse=True)
+    return merged[:5]
 
 
-def _normalize_holder(h: dict) -> dict:
-    addr = h.get("proxyWallet") or h.get("address") or h.get("wallet") or "?"
-    amount = h.get("amount") or h.get("balance") or h.get("shares") or "?"
-    return {"address": str(addr), "amount": amount}
-
-
-def _resolve_condition_id(win_ts: int) -> Optional[str]:
-    """Aktif 5dk market'in conditionId'sini gamma-api slug'indan cozer."""
+def _resolve_market(win_ts: int) -> tuple[Optional[str], Optional[list]]:
+    """Aktif 5dk market: (conditionId, outcomes[]) gamma-api slug'indan."""
     slug = f"btc-updown-5m-{win_ts}"
     resp = requests.get(GAMMA_URL + slug, headers=HTTP_HEADERS, timeout=3)
     resp.raise_for_status()
     markets = resp.json()
     if isinstance(markets, list) and markets and isinstance(markets[0], dict):
-        cid = markets[0].get("conditionId") or markets[0].get("condition_id")
+        m = markets[0]
+        cid = m.get("conditionId") or m.get("condition_id")
+        outcomes = m.get("outcomes")
+        if isinstance(outcomes, str):
+            try:
+                outcomes = json.loads(outcomes)
+            except (json.JSONDecodeError, TypeError):
+                outcomes = None
         if cid:
-            return str(cid)
-    return None
+            return str(cid), (outcomes if isinstance(outcomes, list) else None)
+    return None, None
 
 
 async def poly_holders_loop(state: ScannerState, stop: asyncio.Event) -> None:
@@ -779,23 +810,25 @@ async def poly_holders_loop(state: ScannerState, stop: asyncio.Event) -> None:
     while not stop.is_set():
         try:
             cid = POLY_CONDITION_ID
+            outcomes: Optional[list] = None
             if not cid:
                 win = window_ts(time.time())
-                cid = await asyncio.to_thread(_resolve_condition_id, win)
+                cid, outcomes = await asyncio.to_thread(_resolve_market, win)
             if not cid:
                 state.holders_market = ""
                 state.holders_status = "market cozulemedi"
                 log.info("[POLY BALINALARI] aktif market conditionId cozulemedi.")
             else:
                 state.holders_market = cid
-                holders = await asyncio.to_thread(_fetch_holders, cid)
+                holders = await asyncio.to_thread(_fetch_holders, cid, outcomes)
                 if holders:
-                    state.holders = [_normalize_holder(h) for h in holders[:5]]
+                    state.holders = holders
                     state.holders_status = "canli"
-                    log.info("[POLY BALINALARI] top-%d cuzdan (%s):",
-                             len(state.holders), cid[:12])
-                    for i, h in enumerate(state.holders, 1):
-                        log.info("   %d. %s -> %s", i, h["address"], h["amount"])
+                    log.info("[POLY BALINALARI] top-%d (iki taraf birlesik) %s:",
+                             len(holders), cid[:12])
+                    for i, h in enumerate(holders, 1):
+                        log.info("   %d. [%s/%s] %s -> %s",
+                                 i, h["side"], h["outcome"], h["address"], h["amount"])
                 else:
                     state.holders_status = "bos"
                     log.info("[POLY BALINALARI] holder verisi bos (%s).", cid[:12])
@@ -987,8 +1020,8 @@ DASHBOARD_HTML: str = """<!doctype html>
   </div>
   <div class="card span12">
     <h2>Polymarket Balinalari (top-5 holder) · <span id="hstat" class="sub"></span></h2>
-    <table><thead><tr><th>#</th><th>Cüzdan</th><th>Bakiye / Pay</th></tr></thead>
-    <tbody id="holders"><tr><td colspan="3" class="empty">veri bekleniyor</td></tr></tbody></table>
+    <table><thead><tr><th>#</th><th>Yön</th><th>Cüzdan</th><th>İsim</th><th>Bakiye / Pay</th></tr></thead>
+    <tbody id="holders"><tr><td colspan="5" class="empty">veri bekleniyor</td></tr></tbody></table>
   </div>
 </main>
 <footer>Yalniz izleme / arastirma araci — emir acmaz. Veri: Binance spot + Polymarket data-api.</footer>
@@ -1099,8 +1132,10 @@ async function tick(){
     (s.holders_market?(' · '+s.holders_market.slice(0,10)+'…'):'');
   const ht=document.getElementById('holders');
   ht.innerHTML=(s.holders&&s.holders.length)?s.holders.map((h,i)=>
-    `<tr><td>${i+1}</td><td class="addr">${h.address}</td><td>${h.amount}</td></tr>`).join('')
-    :'<tr><td colspan="3" class="empty">veri yok (DNS engeli olabilir — bkz. README)</td></tr>';
+    `<tr><td>${i+1}</td>`+
+    `<td><span class="tag ${h.side==='YES'?'tup':'tdn'}">${h.outcome||h.side||'?'}</span></td>`+
+    `<td class="addr">${h.address}</td><td>${h.name||''}</td><td>${fmt(h.amount)}</td></tr>`).join('')
+    :'<tr><td colspan="5" class="empty">veri yok (DNS engeli olabilir — bkz. README)</td></tr>';
 }
 tick();setInterval(tick,750);
 </script>
