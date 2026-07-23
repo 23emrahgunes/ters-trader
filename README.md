@@ -95,10 +95,11 @@ kopyalayıp düzenle (systemd `EnvironmentFile` veya `run.sh` otomatik yükler).
 | `ALARM_DEBOUNCE_SEC` | `10.0` | Aynı yön için tekrar alarm bekleme |
 | `PAPER_ENABLED` | `true` | Paper trade katmanını aç/kapat |
 | `PAPER_DIRECTION` | `reversal` | `reversal` (+OBI→NO) veya `momentum` (+OBI→YES) |
+| `PAPER_INVERT` | `false` | `true`: sinyalin verdiği yönü tersine çevir (down↔up) |
 | `ENTRY_WINDOW_SEC` | `60` | Yalnız pencerenin son N saniyesinde giriş |
 | `REVERSAL_STAT_MIN` | `0.5` | Giriş için min dönüş istatistiği (0..1) |
 | `REVERSAL_LOOKBACK_SEC` | `60` | Dönüş istatistiği hesap penceresi |
-| `PAPER_STAKE_USDC` | `10` | Net PnL için çağrı başına varsayımsal $ notional |
+| `PAPER_STAKE_USDC` | `1` | Net PnL için çağrı başına varsayımsal $ notional |
 | `PRICE_POLL_SEC` | `10` | Canlı YES/NO (gamma) fiyat yoklama aralığı |
 | `ALARM_ENTRY_MIN` | `0` | Alarm-sayısı giriş tetiği (0=kapalı/varsayılan; negatif sonuç verdi) |
 | `WHALE_FLOW_SEC` | `30` | Balina akış penceresi (sn) |

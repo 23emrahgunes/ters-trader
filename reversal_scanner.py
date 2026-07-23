@@ -79,6 +79,7 @@ ALARM_DEBOUNCE_SEC: float = _env_f("ALARM_DEBOUNCE_SEC", 10.0)
 PAPER_ENABLED: bool = _env_b("PAPER_ENABLED", True)
 STRONG_OBI_THRESHOLD: float = _env_f("STRONG_OBI_THRESHOLD", 0.80)
 PAPER_DIRECTION: str = _env("PAPER_DIRECTION", "reversal").lower()  # reversal | momentum
+PAPER_INVERT: bool = _env_b("PAPER_INVERT", False)   # True: son yonu TERSINE cevir (sinyal down->up)
 PAPER_REQUIRE_WHALE: bool = _env_b("PAPER_REQUIRE_WHALE", False)
 WHALE_CONFIRM_SEC: float = _env_f("WHALE_CONFIRM_SEC", 5.0)
 # Giris SON DAKIKAYA birakilir + son dakikada "donus istatistigi" yeterli olmali.
@@ -90,7 +91,7 @@ REVERSAL_LOOKBACK_SEC: float = _env_f("REVERSAL_LOOKBACK_SEC", 60.0)  # istatist
 REVERSAL_STAT_MIN: float = _env_f("REVERSAL_STAT_MIN", 0.5)           # giris icin min oran (0..1)
 # Net PnL: her cagri icin varsayimsal $ notional; giris fiyati = o anki gamma
 # outcome fiyati (canli). Kazanan $1'e cozer. Fiyat yoksa o cagri PnL'e katilmaz.
-PAPER_STAKE_USDC: float = _env_f("PAPER_STAKE_USDC", 10.0)
+PAPER_STAKE_USDC: float = _env_f("PAPER_STAKE_USDC", 1.0)
 PRICE_POLL_SEC: float = _env_f("PRICE_POLL_SEC", 10.0)                # gamma fiyat yoklama araligi
 # Alarm-sayisi tetikleyicisi: bu pencerede >= bu kadar reversal alarmi olduysa
 # son dakikada paper giris acilabilir. VARSAYILAN 0 = KAPALI (denendi, negatif
@@ -460,6 +461,10 @@ class ScannerState:
                 side = "YES" if dom == "+" else "NO"
             else:  # reversal (varsayilan)
                 side = "NO" if dom == "+" else "YES"
+        # TERS mod: sinyalin verdigi yonu cevir (sinyal down -> up).
+        if PAPER_INVERT:
+            side = "NO" if side == "YES" else "YES"
+            trigger += "+ters"
         # Giris kontrat fiyati (o anki gamma outcome fiyati) -> net PnL girisi.
         cprice = None
         if self.price_window_ts == win:
@@ -480,6 +485,7 @@ class ScannerState:
             "source": source,
             "entry_cprice": round(cprice, 4) if cprice else None,
             "trigger": trigger,
+            "inverted": PAPER_INVERT,
             "entry_alarms": alarm_ct,
             "entry_whale_net": wsig["net"],
             "entry_gap": wsig["gap"],
@@ -546,6 +552,7 @@ class ScannerState:
             "enabled": PAPER_ENABLED,
             "strong_threshold": STRONG_OBI_THRESHOLD,
             "direction": PAPER_DIRECTION,
+            "inverted": PAPER_INVERT,
             "entry_window_sec": ENTRY_WINDOW_SEC,
             "stat_min": REVERSAL_STAT_MIN,
             "lookback_sec": REVERSAL_LOOKBACK_SEC,
@@ -1454,7 +1461,7 @@ async function tick(){
   // Paper trade (pencere cozumu)
   const P=s.paper||{};
   document.getElementById('strTxt').textContent=P.strong_threshold;
-  document.getElementById('pDir').textContent=P.direction||'';
+  document.getElementById('pDir').textContent=(P.direction||'')+(P.inverted?' · TERS ⇄':'');
   document.getElementById('entWin').textContent=Math.round(P.entry_window_sec||60);
   document.getElementById('statMin').textContent=Math.round((P.stat_min||0)*100);
   const po=document.getElementById('paperOpen');
