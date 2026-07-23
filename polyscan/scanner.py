@@ -166,3 +166,70 @@ def score(m):
     if m["market_maker"]:
         s *= 0.3
     return round(s * 100, 2)
+
+MARKETS_URL = f"{GAMMA_API}/markets"
+HOLDERS_URL = f"{DATA_API}/holders"
+
+
+def fetch_closed_markets(max_markets=400, pause=0.3, progress=None):
+    out, offset, limit = [], 0, 100
+    while len(out) < max_markets:
+        params = {"closed": "true", "limit": limit, "offset": offset,
+                  "order": "volumeNum", "ascending": "false"}
+        url = f"{MARKETS_URL}?" + urllib.parse.urlencode(params)
+        rows = api_get(url, pause=pause)
+        if isinstance(rows, dict):
+            rows = rows.get("data") or []
+        if not rows:
+            break
+        for m in rows:
+            if isinstance(m, dict):
+                cid = m.get("conditionId") or m.get("condition_id")
+                if cid:
+                    out.append(cid)
+        if len(rows) < limit:
+            break
+        offset += limit
+    return out[:max_markets]
+
+
+def fetch_market_holders(condition_id, limit=50, pause=0.3):
+    url = f"{HOLDERS_URL}?" + urllib.parse.urlencode(
+        {"market": condition_id, "limit": limit})
+    payload = api_get(url, pause=pause)
+    if payload is None:
+        return []
+    groups = payload if isinstance(payload, list) else [payload]
+    addrs = []
+    for grp in groups:
+        if not isinstance(grp, dict):
+            continue
+        for h in (grp.get("holders") or grp.get("data") or []):
+            if not isinstance(h, dict):
+                continue
+            x = str(h.get("proxyWallet") or h.get("address") or "").lower().strip()
+            if x.startswith("0x") and len(x) == 42:
+                addrs.append(x)
+    return addrs
+
+
+def discover_from_markets(max_markets=300, holders_per_market=50,
+                          max_wallets=0, pause=0.3, progress=None):
+    if progress:
+        progress(0, 1, "Kapanmis marketler listeleniyor...")
+    markets = fetch_closed_markets(max_markets=max_markets, pause=pause)
+    if not markets:
+        return {}
+    found = {}
+    for i, cid in enumerate(markets, 1):
+        for x in fetch_market_holders(cid, limit=holders_per_market, pause=pause):
+            if x in found:
+                found[x]["seen"] += 1
+            else:
+                found[x] = {"name": "", "seen": 1}
+        if progress:
+            progress(i, len(markets),
+                     f"{i}/{len(markets)} market - {len(found)} benzersiz cuzdan")
+        if max_wallets and len(found) >= max_wallets:
+            break
+    return dict(sorted(found.items(), key=lambda kv: kv[1]["seen"], reverse=True))

@@ -62,18 +62,25 @@ def _persist():
         pass
 
 
-def run_scan(limit, pause):
+def run_scan(limit, pause, markets=300):
     try:
         with STATE_LOCK:
             STATE.update(running=True, phase="discovering", done=0, total=0,
                          results=[], started_at=time.time(), finished_at=None,
-                         message="Leaderboard havuzu taraniyor...")
+                         message="Kapanmis marketler taraniyor...")
 
         def disc_progress(done, total, msg):
             with STATE_LOCK:
                 STATE.update(done=done, total=total, message=msg)
 
-        cands = scanner.discover_candidates(pause=pause, progress=disc_progress)
+        cands = scanner.discover_from_markets(
+            max_markets=markets, pause=pause, progress=disc_progress)
+        if not cands:
+            with STATE_LOCK:
+                STATE.update(running=False, phase='error',
+                             message='Hic cuzdan bulunamadi - market/holder '
+                                     'ucu cevap vermedi.')
+            return
         addrs = list(cands.keys())
         if limit:
             addrs = addrs[:limit]
@@ -131,8 +138,10 @@ def api_scan():
     body = request.get_json(silent=True) or {}
     limit = int(body.get("limit", 0) or 0)
     pause = float(body.get("pause", 0.3) or 0.3)
+    markets = int(body.get("markets", 300) or 300)
     STOP_FLAG.clear()
-    threading.Thread(target=run_scan, args=(limit, pause), daemon=True).start()
+    threading.Thread(target=run_scan, args=(limit, pause, markets),
+                     daemon=True).start()
     return jsonify({"ok": True})
 
 
@@ -285,6 +294,10 @@ HTML = r"""<!DOCTYPE html>
       <div class="field">
         <label>Aday limiti (0 = hepsi)</label>
         <input type="number" id="limit" value="150" min="0" step="10">
+      </div>
+      <div class="field">
+        <label>Taranacak market</label>
+        <input type="number" id="markets" value="300" min="20" step="50">
       </div>
       <div class="field">
         <label>Istekler arasi (sn)</label>
@@ -463,7 +476,8 @@ async function pull(){
 $("go").onclick = async ()=>{
   $("go").disabled=true;
   await fetch("/api/scan?"+q(),{method:"POST",headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({limit:+$("limit").value, pause:+$("pause").value})});
+    body:JSON.stringify({limit:+$("limit").value, pause:+$("pause").value,
+                         markets:+$("markets").value})});
   pull();
 };
 $("stop").onclick = ()=>fetch("/api/scan/stop?"+q(),{method:"POST"});
