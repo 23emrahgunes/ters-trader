@@ -180,3 +180,23 @@ yakalanamadıysa, ör. bot pencere ortasında başladıysa) o pencerede çağrı
 
 - **Gerçek emir / on-chain execution yok** — paper trade tamamen sanaldır.
 - `reversal-trading` modüler sistemine (gerçek CLOB paper/live execution) entegre değildir.
+
+## Yan araç: `polyscan/` — istikrarlı cüzdan paneli
+
+Bu depoda ana bottan bağımsız çalışan ikinci bir araç var: **`polyscan/`**.
+Polymarket leaderboard'unun "tek vurgun" gürültüsünü eleyip, kârını yüzlerce
+trade'e yaymış **istikrarlı** cüzdanları bulur (clone-trade araştırması için).
+Winrate yerine ROI, örneklem büyüklüğü, profit factor ve **kâr yoğunlaşması**
+(kârın yüzde kaçı tek pozisyondan geldiği) üzerinden sıralar; market maker'ları
+işaretler. Ana bot gibi **emir açmaz.**
+
+Kendi `.venv`'i, kendi `requirements.txt`'i ve kendi systemd birimi vardır; ana
+botun bağımlılıklarına dokunmaz. Panel varsayılan olarak sadece `127.0.0.1:8900`
+dinler (ana bot 8899, çakışmaz) — SSH tüneliyle erişilir.
+
+```bash
+cd polyscan && ./run.sh
+ssh -L 8900:127.0.0.1:8900 kullanici@vps   ->   http://127.0.0.1:8900
+```
+
+Ayrıntı: [`polyscan/README.md`](polyscan/README.md)

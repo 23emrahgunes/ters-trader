@@ -1,0 +1,37 @@
+# systemd servis birimi — polyscan cuzdan paneli.
+# Kurulum (VPS'te, root):
+#   1) Depo /opt/ters-trader'da olsun (veya WorkingDirectory'yi kendi yoluna cek)
+#   2) python3 -m venv /opt/ters-trader/polyscan/.venv
+#      /opt/ters-trader/polyscan/.venv/bin/pip install -r /opt/ters-trader/polyscan/requirements.txt
+#   3) cp polyscan/polyscan.service /etc/systemd/system/
+#      systemctl daemon-reload
+#      systemctl enable --now polyscan
+#   4) Loglar:  journalctl -u polyscan -f
+#   5) Panel:   ssh -L 8900:127.0.0.1:8900 kullanici@vps  ->  http://127.0.0.1:8900
+
+[Unit]
+Description=polyscan Polymarket istikrarli cuzdan tarama paneli
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/ters-trader/polyscan
+EnvironmentFile=-/opt/ters-trader/polyscan/.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONIOENCODING=utf-8
+# Panel sadece loopback'e baglanir; disari acmak icin HOST=0.0.0.0 + POLYSCAN_TOKEN.
+Environment=HOST=127.0.0.1
+Environment=PORT=8900
+ExecStart=/opt/ters-trader/polyscan/.venv/bin/python /opt/ters-trader/polyscan/app.py
+Restart=on-failure
+RestartSec=5
+# Guvenlik sertlestirmesi. results.json yazabilmesi icin kendi dizini acik.
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/ters-trader/polyscan
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
