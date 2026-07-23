@@ -96,6 +96,8 @@ kopyalayıp düzenle (systemd `EnvironmentFile` veya `run.sh` otomatik yükler).
 | `PAPER_ENABLED` | `true` | Paper trade katmanını aç/kapat |
 | `PAPER_DIRECTION` | `reversal` | `reversal` (+OBI→NO) veya `momentum` (+OBI→YES) |
 | `PAPER_INVERT` | `false` | `true`: sinyalin verdiği yönü tersine çevir (down↔up) |
+| `PAPER_MAX_ENTRY_PRICE` | `0.70` | Kontrat fiyatı ≥ bu ise girme (pahalı; 0=kapalı) |
+| `PAPER_MIN_ENTRY_PRICE` | `0.0` | Kontrat fiyatı < bu ise girme (çok ucuz; 0=kapalı) |
 | `ENTRY_WINDOW_SEC` | `60` | Yalnız pencerenin son N saniyesinde giriş |
 | `REVERSAL_STAT_MIN` | `0.5` | Giriş için min dönüş istatistiği (0..1) |
 | `REVERSAL_LOOKBACK_SEC` | `60` | Dönüş istatistiği hesap penceresi |

@@ -80,6 +80,11 @@ PAPER_ENABLED: bool = _env_b("PAPER_ENABLED", True)
 STRONG_OBI_THRESHOLD: float = _env_f("STRONG_OBI_THRESHOLD", 0.80)
 PAPER_DIRECTION: str = _env("PAPER_DIRECTION", "reversal").lower()  # reversal | momentum
 PAPER_INVERT: bool = _env_b("PAPER_INVERT", False)   # True: son yonu TERSINE cevir (sinyal down->up)
+# Giris fiyat filtresi (kontrat 0..1). Alacagimiz tarafin fiyati bu araligin
+# disindaysa GIRME. Varsayilan: yalniz < 0.70 (pahali kontrati alma). Fiyat
+# bilinmiyorsa (gamma yok) filtre uygulanmaz, giris serbest.
+PAPER_MAX_ENTRY_PRICE: float = _env_f("PAPER_MAX_ENTRY_PRICE", 0.70)  # >= bu ise girme (0=kapali)
+PAPER_MIN_ENTRY_PRICE: float = _env_f("PAPER_MIN_ENTRY_PRICE", 0.0)   # < bu ise girme (0=kapali)
 PAPER_REQUIRE_WHALE: bool = _env_b("PAPER_REQUIRE_WHALE", False)
 WHALE_CONFIRM_SEC: float = _env_f("WHALE_CONFIRM_SEC", 5.0)
 # Giris SON DAKIKAYA birakilir + son dakikada "donus istatistigi" yeterli olmali.
@@ -469,6 +474,12 @@ class ScannerState:
         cprice = None
         if self.price_window_ts == win:
             cprice = self.up_price if side == "YES" else self.down_price
+        # Giris fiyat filtresi: pahali (>= max) ya da cok ucuz (< min) ise girme.
+        if cprice is not None:
+            if PAPER_MAX_ENTRY_PRICE > 0 and cprice >= PAPER_MAX_ENTRY_PRICE:
+                return
+            if PAPER_MIN_ENTRY_PRICE > 0 and cprice < PAPER_MIN_ENTRY_PRICE:
+                return
         self.paper_seq += 1
         self.paper_last_window = win
         self.paper_open = {
